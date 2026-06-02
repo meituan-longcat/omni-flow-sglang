@@ -17,6 +17,7 @@ class NgramEmbedding(torch.nn.Module):
         over_embedding_m: int,
         over_embedding_k: int,
         over_embedding_n: int,
+        num_embeddings_text: int,
     ):
         super().__init__()
         assert (
@@ -27,11 +28,16 @@ class NgramEmbedding(torch.nn.Module):
         self.over_embedding_m = over_embedding_m
         self.over_embedding_k = over_embedding_k
         self.over_embedding_n = over_embedding_n
-
+        if num_embeddings_text is None:
+            num_embeddings_text = num_embeddings
+        _rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
+        _mem_before = torch.cuda.memory_allocated() / 1024**3 if torch.cuda.is_available() else float('nan')
+        _res_before = torch.cuda.memory_reserved() / 1024**3 if torch.cuda.is_available() else float('nan')
+        print(f"[rank{_rank}] Before oe alloc: allocated={_mem_before:.3f}GB, reserved={_res_before:.3f}GB | is_dp_attention_enabled()={is_dp_attention_enabled()}", flush=True)
         self.word_embeder = VocabParallelEmbedding(
             num_embeddings,
             embedding_dim,
-            enable_tp=is_dp_attention_enabled(),
+            enable_tp = not is_dp_attention_enabled(),
         )
         self.n_grams = (over_embedding_n - 1) * over_embedding_k
         oe_hidden_dim = embedding_dim // (over_embedding_k * (over_embedding_n - 1))
@@ -48,7 +54,7 @@ class NgramEmbedding(torch.nn.Module):
         self.oe_embeder = VocabParallelEmbedding(
             num_embeddings=self.exclusive_oe_embedder_size_sums[-1],
             embedding_dim=oe_hidden_dim,
-            enable_tp=is_dp_attention_enabled(),
+            enable_tp = not is_dp_attention_enabled(),
         )
 
         self.oe_projection = nn.Parameter(
@@ -74,7 +80,10 @@ class NgramEmbedding(torch.nn.Module):
                 )
                 self.oe_mods[n - 2][k] = mod
                 for delta in range(self.over_embedding_n):
-                    self.oe_weights[n - 2][k][delta] = pow(num_embeddings, delta, mod)
+                    self.oe_weights[n - 2][k][delta] = pow(num_embeddings_text, delta, mod) # 在多模场景下，num_embeddings_text可能不等于num_embeddings
+        _mem_before = torch.cuda.memory_allocated() / 1024**3 if torch.cuda.is_available() else float('nan')
+        _res_before = torch.cuda.memory_reserved() / 1024**3 if torch.cuda.is_available() else float('nan')
+        print(f"[rank{_rank}] AFTER oe alloc: allocated={_mem_before:.3f}GB, reserved={_res_before:.3f}GB", flush=True)
 
     def init_buffers(
         self, max_running_requests: int, chunked_prefill_size: int, device: str

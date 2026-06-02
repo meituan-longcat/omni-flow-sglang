@@ -329,7 +329,7 @@ class LongcatFlashDecoderLayer(nn.Module):
                     v_head_dim=config.v_head_dim,
                     q_lora_rank=config.q_lora_rank,
                     kv_lora_rank=config.kv_lora_rank,
-                    rope_theta=config.rope_parameters["rope_theta"],
+                    rope_theta=config.rope_theta,
                     rope_scaling=None,
                     max_position_embeddings=config.max_position_embeddings,
                     quant_config=(
@@ -509,6 +509,7 @@ class LongcatFlashModel(nn.Module):
                 over_embedding_m=config.ngram_embedding_m,
                 over_embedding_k=config.ngram_embedding_k,
                 over_embedding_n=config.ngram_embedding_n,
+                num_embeddings_text=config.vocab_size_text,
             )
         else:
             self.use_ngram_embedding = False

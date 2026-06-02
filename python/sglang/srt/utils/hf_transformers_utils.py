@@ -572,6 +572,7 @@ def get_config(
         ["LongcatCausalLM"],
         ["LongcatFlashForCausalLM"],
         ["LongcatFlashNgramForCausalLM"],
+        ["LongcatNextForCausalLM"],
     ]:
         config.model_type = "longcat_flash"
 

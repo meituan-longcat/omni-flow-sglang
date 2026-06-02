@@ -1008,6 +1008,18 @@ class OmniFlowRadixCache(BasePrefixCache):
         """Cache request when it is unfinished."""
         finish_len = len(req.fill_ids)
         req.cache_protected_len = finish_len
+
+        if chunked:
+            # Update prefix_indices so that init_next_round_input() (called
+            # without tree_cache for chunked requests) correctly computes:
+            #   extend_input_len = len(fill_ids) - len(prefix_indices)
+            # Without this, prefix_indices stays empty and extend_input_len
+            # never decreases, causing infinite prefill chunking.
+            kv_indices = self.req_to_token_pool.req_to_token[
+                req.req_pool_idx, :finish_len
+            ]
+            req.prefix_indices = kv_indices.to(dtype=torch.int64, copy=True)
+
         self.request_cache.publish_unfinished_req(req, finish_len)
 
     def evict(self, params: EvictParams) -> EvictResult:

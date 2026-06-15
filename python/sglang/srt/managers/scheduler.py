@@ -19,7 +19,7 @@ import os
 import signal
 import sys
 import time
-from collections import deque
+from collections import defaultdict, deque
 from contextlib import nullcontext
 from dataclasses import dataclass
 from http import HTTPStatus
@@ -159,6 +159,7 @@ from sglang.srt.managers.schedule_batch import (
     MultimodalInputs,
     Req,
     ScheduleBatch,
+    collect_group_specs,
 )
 from sglang.srt.managers.schedule_policy import (
     AddReqResult,
@@ -2296,6 +2297,7 @@ class Scheduler(
         if new_batch is not None:
             # Run prefill first if possible
             ret = new_batch
+            ret.filter_batch()
         else:
             # Run decode (skip for prefill-only batches)
             if (
@@ -2323,6 +2325,36 @@ class Scheduler(
         if self.pp_size > 1:
             res = min(res, self.req_to_token_pool.available_size())
         return res
+
+    def _group_first_iterator(self, l):
+        group_sizes = collect_group_specs(l)
+        group_reqs = defaultdict(list)
+        non_group_reqs = []
+        is_tp0 = self.tp_rank == 0
+
+        for req in l:
+            g_name, group_size = req.get_group_specs()
+            if g_name is not None:
+                if g_name in group_sizes:
+                    if group_sizes[g_name] != group_size and is_tp0:
+                        logger.warning(
+                            f"Group '{g_name}' has inconsistent group_size: "
+                            f"expected {group_sizes[g_name]}, got {group_size}"
+                        )
+                group_reqs[g_name].append(req)
+            else:
+                non_group_reqs.append(req)
+
+        for g_name, g_reqs in group_reqs.items():
+            expected_size = group_sizes[g_name]
+            if len(g_reqs) == expected_size:
+                logger.info(f"_group_first_iterator: Group '{g_name}' is ready, yielding {len(g_reqs)} requests")
+                yield from g_reqs
+            else:
+                if is_tp0:
+                    logger.warning(f"_group_first_iterator: Group '{g_name}' is not ready, {g_reqs=}")
+
+        yield from non_group_reqs
 
     def get_new_batch_prefill(self) -> Optional[ScheduleBatch]:
         prefill_delayer_single_pass = None
@@ -2437,7 +2469,7 @@ class Scheduler(
             running_loras = {req.lora_id for req in self.running_batch.reqs}
 
         # Get requests from the waiting queue to a new prefill batch
-        for req in self.waiting_queue:
+        for req in self._group_first_iterator(self.waiting_queue):
             if self.enable_lora and req.lora_id not in running_loras:
                 if self.enable_lora_overlap_loading:
                     # For overlapping loading of LoRA weights with computation, we will load each adapter one at a time,

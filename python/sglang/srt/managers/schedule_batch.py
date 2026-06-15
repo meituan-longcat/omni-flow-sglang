@@ -109,6 +109,67 @@ MM_PAD_SHIFT_VALUE = 1_000_000
 logger = logging.getLogger(__name__)
 
 
+def collect_group_specs(requests):
+    from collections import defaultdict
+    group_sizes = {}
+    for req in requests:
+        group_name, group_size = req.get_group_specs()
+        if group_name is None:
+            continue
+        if group_name in group_sizes:
+            if group_sizes[group_name] != group_size:
+                if get_tensor_model_parallel_rank() == 0:
+                    logger.warning(
+                        f"Group '{group_name}' has inconsistent group_size: "
+                        f"expected {group_sizes[group_name]}, got {group_size}"
+                    )
+        else:
+            group_sizes[group_name] = group_size
+    return group_sizes
+
+
+def filter_incomplete_groups(reqs, keep_indices):
+    from collections import defaultdict
+
+    if not keep_indices:
+        return keep_indices
+
+    group_counts = defaultdict(int)
+    group_sizes = {}
+
+    for idx in keep_indices:
+        group_name, group_size = reqs[idx].get_group_specs()
+        if group_name is None:
+            continue
+        group_counts[group_name] += 1
+        if group_name in group_sizes:
+            if group_sizes[group_name] != group_size:
+                if get_tensor_model_parallel_rank() == 0:
+                    logger.warning(
+                        f"Group '{group_name}' has inconsistent group_size: "
+                        f"expected {group_sizes[group_name]}, got {group_size}"
+                    )
+        else:
+            group_sizes[group_name] = group_size
+
+    incomplete_groups = {
+        name for name, count in group_counts.items()
+        if count != group_sizes[name]
+    }
+
+    if not incomplete_groups:
+        return keep_indices
+
+    if get_tensor_model_parallel_rank() == 0:
+        logger.warning(f"Incomplete Filter Found: {incomplete_groups=}, {reqs=}")
+    filtered = []
+    for idx in keep_indices:
+        group_name, _ = reqs[idx].get_group_specs()
+        if group_name is None or group_name not in incomplete_groups:
+            filtered.append(idx)
+    return filtered
+
+
 @lru_cache(maxsize=1)
 def sanity_check_mm_pad_shift_value(vocab_size: int) -> None:
     if vocab_size > MM_PAD_SHIFT_VALUE:
@@ -884,6 +945,16 @@ class Req(ReqDllmMixin):
         self.state_info_dict = {}
         self.tmp_info_dict = {}
         self.output_cache_dict = {}
+
+    def get_group_specs(self):
+        if not self.input_extra_infos:
+            return None, None, None
+        group_name = self.input_extra_infos.get("group_name", None)
+        if group_name is not None and self.input_extra_infos.get("group_size") is None:
+            group_size = 1
+        else:
+            group_size = self.input_extra_infos.get("group_size")
+        return group_name, group_size
 
     @property
     def seqlen(self) -> int:
@@ -2215,6 +2286,8 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                 if not self.reqs[i].finished()
                 and self.reqs[i] not in chunked_req_to_exclude
             ]
+
+            keep_indices = filter_incomplete_groups(self.reqs, keep_indices)
 
         if keep_indices is None or len(keep_indices) == 0:
             # Filter out all requests

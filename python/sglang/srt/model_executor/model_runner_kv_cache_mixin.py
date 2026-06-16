@@ -188,25 +188,61 @@ class ModelRunnerKVCacheMixin:
 
         # 跨 role 共享 KV pool 的 page_count 协商：在本进程算出 local_token_capacity
         # 之后，立即把它换算成 page_count 上报到 MM 端的 SlotsManager slot；
-        # 后到方会把 slot 收紧成所有成员中最小的 page_count，全员对齐后再继续
-        # alloc。这样 alloc_global_params 阶段不会出现 page_count mismatch，
-        # buffer 就一份物理显存。
+        # 全员到齐后所有成员看到 min(proposed_i) 作为 final page_count，
+        # alloc_global_params 阶段一定不会出现 page_count mismatch。
+        #
+        # expected_member_count 推断顺序：
+        #   1) 显式 env OMNI_FLOW_KV_SYNC_EXPECTED（int）
+        #   2) 复用 OMNI_FLOW_KV_BARRIERS 的 expected（同 device barrier 的成员数
+        #      就是该 device 上 share KV pool 的 role 子进程数；与 sync 成员一致）
+        #   3) 缺省 1（单成员，不阻塞，等价旧行为）
         if RequestCache is not None:
             try:
+                import os as _os
                 page_size = max(int(getattr(self, "page_size", 1) or 1), 1)
                 local_page_count = max(local_token_capacity // page_size, 0)
                 if local_page_count > 0:
+                    expected = 1
+                    explicit = _os.environ.get("OMNI_FLOW_KV_SYNC_EXPECTED", "").strip()
+                    if explicit:
+                        try:
+                            expected = max(int(explicit), 1)
+                        except ValueError:
+                            expected = 1
+                    else:
+                        barriers_env = _os.environ.get("OMNI_FLOW_KV_BARRIERS", "")
+                        if barriers_env:
+                            for piece in barriers_env.split(";"):
+                                piece = piece.strip()
+                                if not piece:
+                                    continue
+                                try:
+                                    _name, exp_str = piece.rsplit(":", 1)
+                                    expected = max(expected, int(exp_str))
+                                except ValueError:
+                                    pass
+                    role = _os.environ.get("__OMNI_FLOW_ROLE__", "unknown_role")
+                    inst = _os.environ.get(
+                        "__OMNI_FLOW_INSTANCE_ID__",
+                        _os.environ.get("__OMNI_FLOW_REPLICA__", "unknown"),
+                    )
+                    dev_str = (
+                        f"cuda:{self.gpu_id}" if self.device == "cuda" else self.device
+                    )
+                    member_id = f"{role}:{inst}:{dev_str}:tp{getattr(self, 'tp_rank', 0)}"
                     final_pc = RequestCache.get_instance().sync_global_params_page_count(
                         name="kv_cache",
                         page_size=page_size,
-                        device=f"cuda:{self.gpu_id}" if self.device == "cuda" else self.device,
+                        device=dev_str,
                         proposed_page_count=local_page_count,
+                        expected_member_count=expected,
+                        member_id=member_id,
                     )
                     if final_pc is not None and final_pc != local_page_count:
                         logger.info(
                             f"profile_max_num_token: page_count synced "
-                            f"local={local_page_count} -> shared={final_pc}; "
-                            f"adjusting token capacity accordingly"
+                            f"local={local_page_count} -> shared={final_pc} "
+                            f"expected_members={expected}; adjusting token capacity"
                         )
                         local_token_capacity = final_pc * page_size
             except Exception as _e:

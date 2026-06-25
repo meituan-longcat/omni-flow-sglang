@@ -1524,21 +1524,6 @@ class DenoisingStage(PipelineStage):
         guidance: torch.Tensor,
         **kwargs,
     ):
-        # Cache the last invocation args so external callers (e.g.
-        # OmniFlow's DiffusionSglangBackend._do_pos_recompute) can replay
-        # a single positive forward without re-deriving the full denoising
-        # context. Keeping references is cheap — these tensors are also
-        # held by the caller for the duration of one timestep — and is
-        # cleared on each new step automatically since this method is
-        # called every step.
-        self._last_predict_args = {
-            "current_model": current_model,
-            "latent_model_input": latent_model_input,
-            "timestep": timestep,
-            "target_dtype": target_dtype,
-            "guidance": guidance,
-            **kwargs,
-        }
         return current_model(
             hidden_states=latent_model_input,
             timestep=timestep,

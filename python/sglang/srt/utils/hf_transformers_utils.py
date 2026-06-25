@@ -254,6 +254,42 @@ def get_hf_text_config(config: PretrainedConfig):
     return config
 
 
+_LONGCAT_ARCHITECTURES = {
+    "LongcatCausalLM",
+    "LongcatFlashForCausalLM",
+    "LongcatFlashNgramForCausalLM",
+    "LongcatNextForCausalLM",
+}
+
+
+def _is_longcat_model(model_path: str) -> bool:
+    """Detect Longcat architecture from config.json without importing remote code."""
+    config_file = os.path.join(str(model_path), "config.json")
+    if not os.path.isfile(config_file):
+        return False
+    with open(config_file, "r") as f:
+        config_dict = json.load(f)
+    archs = config_dict.get("architectures") or []
+    return any(a in _LONGCAT_ARCHITECTURES for a in archs)
+
+
+def _load_longcat_model(model_path: str) -> "LongcatFlashConfig":
+    """Load a LongcatFlashConfig directly from config.json, bypassing auto_map.
+
+    LongcatNext checkpoints carry an ``auto_map`` entry pointing to
+    ``configuration_longcat_next.py`` which may be absent or have broken
+    dependencies in some checkpoints.  We instantiate LongcatFlashConfig
+    directly from the raw JSON so AutoConfig never touches that file.
+    """
+    config_file = os.path.join(str(model_path), "config.json")
+    with open(config_file, "r") as f:
+        config_dict = json.load(f)
+    config_dict.pop("auto_map", None)
+    config = LongcatFlashConfig(**config_dict)
+    config._name_or_path = model_path
+    return config
+
+
 # Temporary hack for DeepSeek-V3.2 model
 def _load_deepseek_v32_model(
     model_path: str,
@@ -508,6 +544,8 @@ def get_config(
         config = _load_mistral_large_3_for_causal_LM(
             model, trust_remote_code=trust_remote_code, revision=revision
         )
+    elif _is_longcat_model(model):
+        config = _load_longcat_model(model)
     else:
         _ensure_llama_flash_attention2_compat()
         try:

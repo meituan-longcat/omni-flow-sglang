@@ -233,92 +233,33 @@ class TritonAttnBackend(AttentionBackend):
             MAX_NUM_SEQ=SCHEDULE_SEQ,
         )
 
-    # Side-channel key written by omni_flow HunyuanImage-3 prefix_matching
-    # (omni_flow.compute_flow.utils.gen_page_ids.HISTORY_IMAGE_BLOCK_ID_KEY).
-    # Loose string coupling on purpose: this fork must not import omni_flow.
-    _IMAGE_BLOCK_ID_KEY = "history_image_block_id"
+    def _build_extend_custom_mask(self, forward_batch, qo_indptr, bs):
+        """Ask the omni_flow RequestCache for a model-specific extend
+        custom_mask, or return ``(None, None)`` (default causal path).
 
-    def _maybe_build_image_block_mask(self, forward_batch, qo_indptr, bs):
-        """Build a per-request extend custom_mask for HunyuanImage-3
-        ``joint_full`` attention, or ``(None, None)`` when not applicable.
-
-        Reads the per-token ``history_image_block_id`` side channel from
-        ``forward_batch.request_cache_input`` (already attached before
-        ``init_forward_metadata`` runs, see forward_batch_info.py). Tokens
-        sharing a non-negative block id attend to each other bidirectionally;
-        everything else stays causal. Layout matches the triton extend kernel
-        expectation: per request a row-major ``(extend_len, seq_len)`` bool
-        buffer (seq_len = prefix + extend), the extend columns at
-        ``[prefix:seq_len]`` carrying ``causal | same_block``; prefix columns
-        are left 0 and ignored by the kernel (skip_prefix_custom_mask=True).
-        ``mask_indptr`` is the cumulative ``extend_len * seq_len`` per request,
-        mirroring the target-verify path.
+        Reached through the dynamic shim ``sglang.srt.mem_cache.request_cache``
+        (loaded from omni_flow via ``REQUEST_CACHE_MODULE_PATH``), so this fork
+        keeps zero static omni_flow imports. When request_cache is disabled /
+        unavailable, or no builder is registered, falls back to causal.
         """
-        rc = getattr(forward_batch, "request_cache_input", None)
-        if not rc:
+        try:
+            from sglang.srt.mem_cache.request_cache import RequestCache as _RC
+        except Exception:
             return None, None
-        # This mask layout targets the 2-stage extend kernel (extend columns
-        # at [prefix:seq_len], prefix columns skipped). The deterministic
-        # 1-stage unified kernel uses a different full-sequence layout, so
-        # don't emit a mask there — fall back to causal (HunyuanImage-3
-        # understand does not run deterministic mode).
-        if getattr(self, "enable_deterministic", False):
+        if _RC is None or not _RC.has_instance():
             return None, None
-        block_ids = rc.get(self._IMAGE_BLOCK_ID_KEY)
-        if block_ids is None:
+        inst = _RC.get_instance()
+        builder = getattr(inst, "build_extend_custom_mask", None)
+        if builder is None:
             return None, None
-        block_ids = block_ids.reshape(-1)
-        total_extend = int(qo_indptr[-1].item())
-        # Only the fresh extend tokens carry a block id; bail out on any
-        # shape mismatch rather than risk a misaligned mask.
-        if block_ids.numel() != total_extend or total_extend == 0:
-            return None, None
-        block_ids = block_ids.to(device=self.device, dtype=torch.int64)
-        if int((block_ids >= 0).sum().item()) == 0:
-            return None, None
-
-        seq_lens_cpu = forward_batch.seq_lens[:bs].tolist()
-        ext_lens_cpu = forward_batch.extend_seq_lens[:bs].tolist()
-        qo_cpu = qo_indptr[: bs + 1].tolist()
-
-        mask_parts = []
-        seq_mask_len = []
-        for r in range(bs):
-            E = int(ext_lens_cpu[r])
-            L = int(seq_lens_cpu[r])
-            if E <= 0 or L < E:
-                # Degenerate / inconsistent request: emit an all-pass row so
-                # the offsets stay aligned; kernel will fall back to its own
-                # masking for this tile.
-                mask_parts.append(
-                    torch.ones((max(E, 0) * max(L, 0),), dtype=torch.bool,
-                               device=self.device)
-                )
-                seq_mask_len.append(max(E, 0) * max(L, 0))
-                continue
-            bid = block_ids[qo_cpu[r] : qo_cpu[r] + E]
-            idx = torch.arange(E, device=self.device)
-            causal = idx[:, None] >= idx[None, :]
-            same_block = (bid[:, None] == bid[None, :]) & (bid[:, None] >= 0)
-            patt = causal | same_block
-            m = torch.zeros((E, L), dtype=torch.bool, device=self.device)
-            m[:, L - E : L] = patt
-            mask_parts.append(m.reshape(-1))
-            seq_mask_len.append(E * L)
-
-        custom_mask = torch.cat(mask_parts)
-        if self.mask_indptr is not None:
-            mask_indptr = self.mask_indptr
-        else:
-            mask_indptr = torch.zeros(
-                (bs + 1,), dtype=torch.int64, device=self.device
-            )
-        mask_indptr[0] = 0
-        mask_indptr[1 : bs + 1] = torch.tensor(
-            seq_mask_len, dtype=torch.int64, device=self.device
-        ).cumsum(0)
-        mask_indptr = mask_indptr[: bs + 1]
-        return custom_mask, mask_indptr
+        return builder(
+            forward_batch,
+            qo_indptr,
+            bs,
+            device=self.device,
+            mask_indptr_buf=self.mask_indptr,
+            enable_deterministic=getattr(self, "enable_deterministic", False),
+        )
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         """Init auxiliary variables for triton attention backend."""
@@ -502,13 +443,14 @@ class TritonAttnBackend(AttentionBackend):
             qo_indptr = self.qo_indptr
             qo_indptr[1 : bs + 1] = torch.cumsum(forward_batch.extend_seq_lens, dim=0)
             qo_indptr = qo_indptr[: bs + 1]
-            # HunyuanImage-3 ``joint_full``: when this extend batch carries
-            # cond-image regions (a per-token ``history_image_block_id`` side
-            # channel with non -1 entries), build a per-request custom_mask
-            # that keeps text causal but promotes intra-image-block attention
-            # to full. Returns (None, None) for plain-text / non-Hunyuan
-            # batches so the default causal path is untouched.
-            custom_mask, mask_indptr = self._maybe_build_image_block_mask(
+            # Model-specific extend custom_mask (e.g. HunyuanImage-3
+            # ``joint_full``: text causal but intra-image-block attention
+            # promoted to full). The builder lives on the omni_flow
+            # RequestCache and is reached through the dynamic shim
+            # ``sglang.srt.mem_cache.request_cache`` — this fork imports no
+            # omni_flow module statically. Returns (None, None) for plain-text
+            # / unregistered batches so the default causal path is untouched.
+            custom_mask, mask_indptr = self._build_extend_custom_mask(
                 forward_batch, qo_indptr, bs
             )
             attn_logits = None

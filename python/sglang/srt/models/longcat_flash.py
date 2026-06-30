@@ -246,7 +246,14 @@ class LongcatFlashMoE(nn.Module):
             top_k=self.top_k,
             renormalize=False,
             use_grouped_topk=False,
-            correction_bias=self.router.e_score_correction_bias.data,
+            # 传 Parameter 对象本身、不取 .data：共享权重路径下，模型在 meta 上构造，
+            # allocator.finalize 用 torch.utils.swap_tensors 把 Parameter 内部 storage
+            # in-place 换成 IPC cuda tensor、保持 Python 对象 identity 不变；
+            # 而 `.data` 每次访问都派生一个新 view 对象、view 的 storage 是 __init__
+            # 那一瞬的 meta 快照，swap 之后不会跟着变 —— 下游 forward 时拿到的就是
+            # meta tensor，与 cuda scores 加法 raise "Tensor on device meta is not on
+            # the expected device cuda:N"。
+            correction_bias=self.router.e_score_correction_bias,
             layer_id=layer_id,
         )
         self.topk.forward = self.topk.forward_native

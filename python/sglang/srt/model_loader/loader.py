@@ -696,7 +696,6 @@ class DefaultModelLoader(BaseModelLoader):
             if _enable_shared_weights:
                 from omni_flow.compute_flow.utils import shared_weight_v2 as swv2
                 mgr = SharedKVAndWeightManager.get_instance()
-                model_class, _ = get_model_architecture(model_config)
 
                 def _build():
                     with target_device:
@@ -714,8 +713,9 @@ class DefaultModelLoader(BaseModelLoader):
                             with device_loading_context(module, target_device):
                                 quant_method.process_weights_after_loading(module)
 
+                # weight_root=ckpt 路径：跨模型类共享同一 ckpt 的重叠权重
                 model = swv2.load_model_shared(
-                    mgr, model_class.__name__, target_device,
+                    mgr, model_config.model_path, target_device,
                     build_model=_build, load_weights=_load, postprocess=_post,
                 )
             else:
@@ -3140,10 +3140,9 @@ class RunaiModelStreamerLoader(BaseModelLoader):
                 _enable_shared = False
 
             if _enable_shared:
-                # fresh-load 走 v2 owner/follower 编排（与主 load_model 同一 helper）
+                # fresh-load 走 v2 统一编排（与主 load_model 同一 helper）
                 from omni_flow.compute_flow.utils import shared_weight_v2 as swv2
                 mgr = SharedKVAndWeightManager.get_instance()
-                model_class, _ = get_model_architecture(model_config)
 
                 def _build():
                     with target_device:
@@ -3160,7 +3159,7 @@ class RunaiModelStreamerLoader(BaseModelLoader):
                                 quant_method.process_weights_after_loading(module)
 
                 model = swv2.load_model_shared(
-                    mgr, model_class.__name__, target_device,
+                    mgr, model_config.model_path, target_device,
                     build_model=_build, load_weights=_load, postprocess=_post,
                 )
             else:

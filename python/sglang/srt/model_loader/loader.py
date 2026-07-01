@@ -678,33 +678,75 @@ class DefaultModelLoader(BaseModelLoader):
 
         target_device = torch.device(device_config.device)
         quant_config = _get_quantization_config(model_config, self.load_config)
-        with set_default_torch_dtype(model_config.dtype):
-            with target_device:
-                model = _initialize_model(
-                    model_config,
-                    self.load_config,
-                    quant_config,
-                )
-
-            self.load_weights_and_postprocess(
-                model, self._get_all_weights(model_config, model), target_device
+        # 共享权重路径（v2，load 期判别）：哨兵串行选 owner/follower。
+        # - owner：真显存构造 → load+post-process → 内容校验和判别真权重 → 逐 param
+        #   搬远端 IPC 即释放本地（全程 ≤ 1×）→ 发布 registry。
+        # - follower：Parameter→meta 构造（省本地权重）→ 按 owner registry 绑定远端。
+        # 设计文档见 omni_flow/compute_flow/utils/SHARED_WEIGHT_LOAD_TIME_DISCRIMINATION.md。
+        # 总开关由 SharedKVAndWeightManager.is_shared_weight_enabled() 统一判断。
+        try:
+            from omni_flow.compute_flow.utils.shared_kv_and_weight import (
+                SharedKVAndWeightManager,
             )
+            _enable_shared_weights = SharedKVAndWeightManager.is_shared_weight_enabled()
+        except Exception:
+            _enable_shared_weights = False
+
+        with set_default_torch_dtype(model_config.dtype):
+            if _enable_shared_weights:
+                from omni_flow.compute_flow.utils import shared_weight_v2 as swv2
+                mgr = SharedKVAndWeightManager.get_instance()
+
+                def _build():
+                    with target_device:
+                        return _initialize_model(
+                            model_config, self.load_config, quant_config,
+                        )
+
+                def _load(m):
+                    m.load_weights(self._get_all_weights(model_config, m))
+
+                def _post(m):
+                    for _, module in m.named_modules():
+                        quant_method = getattr(module, "quant_method", None)
+                        if quant_method is not None:
+                            with device_loading_context(module, target_device):
+                                quant_method.process_weights_after_loading(module)
+
+                # weight_root=ckpt 路径：跨模型类共享同一 ckpt 的重叠权重
+                model = swv2.load_model_shared(
+                    mgr, model_config.model_path, target_device,
+                    build_model=_build, load_weights=_load, postprocess=_post,
+                )
+            else:
+                with target_device:
+                    model = _initialize_model(
+                        model_config,
+                        self.load_config,
+                        quant_config,
+                    )
+                self.load_weights_and_postprocess(
+                    model, self._get_all_weights(model_config, model), target_device
+                )
 
         self.counter_after_loading_weights = time.perf_counter()
         return model.eval()
 
     @staticmethod
     def load_weights_and_postprocess(model, weights, target_device):
-        model.load_weights(weights)
+        """对**已构造**的 model 跑 load_weights + 量化 post-process。
 
+        共享权重路径（v2）下，这条用于热更新（``update_weights_from_disk`` 原地
+        reload）：此时 model 的 param 类型已在初次 load 时固化——owner 的 param 是
+        指向 IPC 的普通 Parameter（重新 ``copy_`` 即真写进共享显存），follower 的
+        是 ``SkipWriteParameter``（自动吞掉写、不污染共享显存）。因此**无需再做
+        rebind / materialize**，直接 load 即可，共享语义由 param 类型自然保证。
+        """
+        model.load_weights(weights)
         for _, module in model.named_modules():
             quant_method = getattr(module, "quant_method", None)
             if quant_method is not None:
-                # When quant methods need to process weights after loading
-                # (for repacking, quantizing, etc), they expect parameters
-                # to be on the global target device. This scope is for the
-                # case where cpu offloading is used, where we will move the
-                # parameters onto device for processing and back off after.
+                # quant 方法在 load 后 repack/量化，期望 param 在 target device 上。
                 with device_loading_context(module, target_device):
                     quant_method.process_weights_after_loading(module)
 
@@ -3089,15 +3131,47 @@ class RunaiModelStreamerLoader(BaseModelLoader):
 
         target_device = torch.device(device_config.device)
         with set_default_torch_dtype(model_config.dtype):
-            with target_device:
-                model = _initialize_model(
-                    model_config,
-                    self.load_config,
+            try:
+                from omni_flow.compute_flow.utils.shared_kv_and_weight import (
+                    SharedKVAndWeightManager,
                 )
+                _enable_shared = SharedKVAndWeightManager.is_shared_weight_enabled()
+            except Exception:
+                _enable_shared = False
 
-            DefaultModelLoader.load_weights_and_postprocess(
-                model, self._get_all_weights(model_config, model), target_device
-            )
+            if _enable_shared:
+                # fresh-load 走 v2 统一编排（与主 load_model 同一 helper）
+                from omni_flow.compute_flow.utils import shared_weight_v2 as swv2
+                mgr = SharedKVAndWeightManager.get_instance()
+
+                def _build():
+                    with target_device:
+                        return _initialize_model(model_config, self.load_config)
+
+                def _load(m):
+                    m.load_weights(self._get_all_weights(model_config, m))
+
+                def _post(m):
+                    for _, module in m.named_modules():
+                        quant_method = getattr(module, "quant_method", None)
+                        if quant_method is not None:
+                            with device_loading_context(module, target_device):
+                                quant_method.process_weights_after_loading(module)
+
+                model = swv2.load_model_shared(
+                    mgr, model_config.model_path, target_device,
+                    build_model=_build, load_weights=_load, postprocess=_post,
+                )
+            else:
+                with target_device:
+                    model = _initialize_model(
+                        model_config,
+                        self.load_config,
+                    )
+
+                DefaultModelLoader.load_weights_and_postprocess(
+                    model, self._get_all_weights(model_config, model), target_device
+                )
 
         return model.eval()
 

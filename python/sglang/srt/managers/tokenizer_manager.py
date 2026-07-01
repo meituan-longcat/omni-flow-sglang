@@ -24,6 +24,7 @@ import signal
 import socket
 import sys
 import threading
+import traceback
 from collections import deque
 from contextlib import nullcontext
 from datetime import datetime
@@ -68,6 +69,8 @@ from sglang.srt.managers.io_struct import (
     UpdateWeightFromDiskReqInput,
     UpdateWeightFromDiskReqOutput,
     WatchLoadUpdateReq,
+    EmbeddingLookupReqInput,
+    EmbeddingLookupReqOutput,
 )
 from sglang.srt.managers.mm_utils import TensorTransportMode, wrap_shm_features
 from sglang.srt.managers.multimodal_processor import get_mm_processor, import_processors
@@ -969,6 +972,7 @@ class TokenizerManager(TokenizerCommunicatorMixin, TokenizerManagerScoreMixin):
                 bootstrap_room=obj.bootstrap_room,
                 lora_id=obj.lora_id,
                 input_embeds=input_embeds,
+                input_extra_infos=obj.input_extra_infos,
                 session_params=session_params,
                 custom_logit_processor=obj.custom_logit_processor,
                 require_reasoning=obj.require_reasoning,
@@ -1400,6 +1404,28 @@ class TokenizerManager(TokenizerCommunicatorMixin, TokenizerManagerScoreMixin):
             await self.send_to_scheduler.send_pyobj(obj)
             self.is_pause_cond.notify_all()
 
+
+    async def embedding_lookup(self, rid: str, text_list: List[List[str]] = None, input_ids_list: List[List[int]] = None, aux_info: Dict = None):
+        self.auto_create_handle_loop()
+        if text_list is not None:
+            if self.tokenizer is None:
+                raise ValueError(
+                    "The engine initialized with skip_tokenizer_init=True cannot "
+                    "accept text prompts. Please provide input_ids or re-initialize "
+                    "the engine with skip_tokenizer_init=False."
+                )
+            if input_ids_list is None:
+                input_ids_list = []
+            for input_text in text_list:
+                input_ids = self.tokenizer.encode(input_text)
+                input_ids_list.append(input_ids)
+        get_emb_req = EmbeddingLookupReqInput(rid=rid, input_ids_list=input_ids_list, aux_info=aux_info)
+        try:
+            res: List[EmbeddingLookupReqOutput] = await self.embedding_lookup_communicator(get_emb_req)
+            return res[0].output_dict
+        except:
+            raise RuntimeError(traceback.format_exc())
+
     async def update_weights_from_disk(
         self,
         obj: UpdateWeightFromDiskReqInput,
@@ -1599,6 +1625,14 @@ class TokenizerManager(TokenizerCommunicatorMixin, TokenizerManagerScoreMixin):
             if getattr(recv_obj, "customized_info", None):
                 for k, v in recv_obj.customized_info.items():
                     meta_info[k] = v[i]
+            # Forward per-req opaque extra info populated by business code
+            # (e.g. omni_flow attaches output tensor descriptors via
+            # Req.output_extra_info). Surfaced at the top level of out_dict to
+            # match the fluentllm contract.
+            req_output_extra_info = None
+            if getattr(recv_obj, "output_extra_infos", None):
+                if i < len(recv_obj.output_extra_infos):
+                    req_output_extra_info = recv_obj.output_extra_infos[i]
             if getattr(recv_obj, "dp_ranks", None):
                 meta_info["dp_rank"] = recv_obj.dp_ranks[i]
 
@@ -1622,6 +1656,8 @@ class TokenizerManager(TokenizerCommunicatorMixin, TokenizerManagerScoreMixin):
                     "output_ids": output_token_ids,
                     "meta_info": meta_info,
                 }
+                if req_output_extra_info is not None:
+                    out_dict["output_extra_info"] = req_output_extra_info
 
             elif isinstance(recv_obj, BatchTokenIDOutput):
                 is_stream = getattr(state.obj, "stream", False)
@@ -1637,6 +1673,8 @@ class TokenizerManager(TokenizerCommunicatorMixin, TokenizerManagerScoreMixin):
                     "output_ids": output_token_ids,
                     "meta_info": meta_info,
                 }
+                if req_output_extra_info is not None:
+                    out_dict["output_extra_info"] = req_output_extra_info
             else:
                 assert isinstance(recv_obj, BatchEmbeddingOutput)
                 out_dict = {

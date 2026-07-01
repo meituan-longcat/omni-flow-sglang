@@ -1022,6 +1022,19 @@ class DenoisingStage(PipelineStage):
         ):
             with self.progress_bar(total=num_inference_steps) as progress_bar:
                 for i, t_host in enumerate(timesteps_cpu):
+                    # External cancel hook: external code (e.g. omni_flow's
+                    # DiffusionSglangBackend.cancel_generate) can flip
+                    # ``self.interrupt`` to True between timesteps; we
+                    # break out of the denoising loop here so the in-flight
+                    # forward exits mid-denoise rather than running to
+                    # completion. Mirrors the pattern in
+                    # ``denoising_dmd.py`` and ``glm_image.py``.
+                    if getattr(self, "interrupt", False):
+                        logger.info(
+                            "DenoisingStage: interrupted at step %d/%d",
+                            i, num_inference_steps,
+                        )
+                        break
                     with StageProfiler(
                         f"denoising_step_{i}",
                         logger=logger,

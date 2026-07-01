@@ -233,6 +233,34 @@ class TritonAttnBackend(AttentionBackend):
             MAX_NUM_SEQ=SCHEDULE_SEQ,
         )
 
+    def _build_extend_custom_mask(self, forward_batch, qo_indptr, bs):
+        """Ask the omni_flow RequestCache for a model-specific extend
+        custom_mask, or return ``(None, None)`` (default causal path).
+
+        Reached through the dynamic shim ``sglang.srt.mem_cache.request_cache``
+        (loaded from omni_flow via ``REQUEST_CACHE_MODULE_PATH``), so this fork
+        keeps zero static omni_flow imports. When request_cache is disabled /
+        unavailable, or no builder is registered, falls back to causal.
+        """
+        try:
+            from sglang.srt.mem_cache.request_cache import RequestCache as _RC
+        except Exception:
+            return None, None
+        if _RC is None or not _RC.has_instance():
+            return None, None
+        inst = _RC.get_instance()
+        builder = getattr(inst, "build_extend_custom_mask", None)
+        if builder is None:
+            return None, None
+        return builder(
+            forward_batch,
+            qo_indptr,
+            bs,
+            device=self.device,
+            mask_indptr_buf=self.mask_indptr,
+            enable_deterministic=getattr(self, "enable_deterministic", False),
+        )
+
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         """Init auxiliary variables for triton attention backend."""
 
@@ -415,8 +443,16 @@ class TritonAttnBackend(AttentionBackend):
             qo_indptr = self.qo_indptr
             qo_indptr[1 : bs + 1] = torch.cumsum(forward_batch.extend_seq_lens, dim=0)
             qo_indptr = qo_indptr[: bs + 1]
-            custom_mask = None
-            mask_indptr = None
+            # Model-specific extend custom_mask (e.g. HunyuanImage-3
+            # ``joint_full``: text causal but intra-image-block attention
+            # promoted to full). The builder lives on the omni_flow
+            # RequestCache and is reached through the dynamic shim
+            # ``sglang.srt.mem_cache.request_cache`` — this fork imports no
+            # omni_flow module statically. Returns (None, None) for plain-text
+            # / unregistered batches so the default causal path is untouched.
+            custom_mask, mask_indptr = self._build_extend_custom_mask(
+                forward_batch, qo_indptr, bs
+            )
             attn_logits = None
             attn_lse = None
             max_extend_len = max(forward_batch.extend_seq_lens_cpu)
@@ -851,6 +887,14 @@ class TritonAttnBackend(AttentionBackend):
                 and self.allow_bidirectional_attention_in_extend
             )
         ):
+            causal = False
+        # HunyuanImage-3 per-image-block custom_mask supersedes the global
+        # causal / DECODER_BIDIRECTIONAL flags: a custom_mask already encodes
+        # causal-text + full-within-image-block. is_causal MUST be False so
+        # the kernel scans the full extend column range — under IS_CAUSAL it
+        # stops at the diagonal block and would drop the within-block upper
+        # triangle (k>q) that makes the image block bidirectional.
+        if self.forward_metadata.custom_mask is not None:
             causal = False
 
         # Deterministic mode: use unified 1-stage kernel

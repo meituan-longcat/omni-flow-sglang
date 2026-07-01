@@ -58,6 +58,11 @@ class LongcatFlashConfig(PretrainedConfig):
         emb_split_num=None,
         **kwargs,
     ):
+        # Pop multimodal sub-configs so PretrainedConfig doesn't store them as
+        # attributes (visual_config / audio_config would trigger is_multimodal=True
+        # in sglang, but LongcatNext's multimodal is handled by omni-flow roles).
+        kwargs.pop("visual_config", None)
+        kwargs.pop("audio_config", None)
         super().__init__(
             pad_token_id=pad_token_id,
             bos_token_id=bos_token_id,
@@ -107,6 +112,9 @@ class LongcatFlashConfig(PretrainedConfig):
         self.hidden_act = "silu"
         self.use_ngram_embedding = ngram_vocab_size_ratio is not None
         if self.use_ngram_embedding:
-            self.ngram_embedding_m = int(ngram_vocab_size_ratio * vocab_size)
+            # 多模ckpt需要使用text_vocab_size
+            self.vocab_size_text = kwargs.get('text_vocab_size', vocab_size)
+            self.ngram_embedding_m = int(ngram_vocab_size_ratio * self.vocab_size_text)
             self.ngram_embedding_n = emb_neighbor_num
             self.ngram_embedding_k = emb_split_num
+            

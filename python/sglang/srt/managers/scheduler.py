@@ -19,7 +19,7 @@ import os
 import signal
 import sys
 import time
-from collections import deque
+from collections import defaultdict, deque
 from contextlib import nullcontext
 from dataclasses import dataclass
 from http import HTTPStatus
@@ -139,6 +139,8 @@ from sglang.srt.managers.io_struct import (
     UpdateWeightsFromDistributedReqInput,
     UpdateWeightsFromIPCReqInput,
     UpdateWeightsFromTensorReqInput,
+    EmbeddingLookupReqInput,
+    EmbeddingLookupReqOutput,
 )
 from sglang.srt.managers.mm_utils import (
     has_shm_features,
@@ -157,6 +159,7 @@ from sglang.srt.managers.schedule_batch import (
     MultimodalInputs,
     Req,
     ScheduleBatch,
+    collect_group_specs,
 )
 from sglang.srt.managers.schedule_policy import (
     AddReqResult,
@@ -182,7 +185,7 @@ from sglang.srt.managers.session_controller import SessionController
 from sglang.srt.managers.utils import GenerationBatchResult, validate_input_length
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams
 from sglang.srt.mem_cache.common import release_kv_cache
-from sglang.srt.mem_cache.radix_cache import RadixCache
+from sglang.srt.mem_cache.radix_cache import RadixCache, OmniFlowRadixCache
 from sglang.srt.mem_cache.session_aware_cache import SessionAwareCache
 from sglang.srt.model_executor.forward_batch_info import ForwardMode, PPProxyTensors
 from sglang.srt.model_loader.utils import get_resolved_model_impl
@@ -230,6 +233,7 @@ from sglang.srt.utils.numa_utils import get_numa_node_if_available, numa_bind_to
 from sglang.srt.utils.tensor_bridge import use_mlx
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 from sglang.utils import TypeBasedDispatcher, get_exception_traceback
+from sglang.srt.mem_cache.request_cache import RequestCache
 
 if is_mps():
     CudaStreamContext = nullcontext
@@ -431,6 +435,24 @@ class Scheduler(
 
         # Init the grammar backend for constrained generation
         self.grammar_manager = GrammarManager(self)
+
+        # ── Optional external short-cut hooks ─────────────────────────────
+        # The same ``REQUEST_CACHE_MODULE_PATH`` env that selects the
+        # RequestCache subclass (see sglang.srt.mem_cache.request_cache)
+        # also controls which Scheduler hooks get registered: if the
+        # resolved subclass exposes ``register_diffusion_hooks(scheduler)``
+        # we call it. Used by the diffusion-role LLM-backbone path to
+        # attach ``forward_for_diffusion`` / ``diffusion_backbone_ping``
+        # without modifying Scheduler source code.
+        if RequestCache:
+            request_cache = RequestCache.get_instance()
+            if hasattr(request_cache, "register_diffusion_hooks"):
+                getattr(RequestCache, "register_diffusion_hooks")(self)
+                logger.info(
+                    f"[diffusion_backbone] {RequestCache.__module__}."
+                    f"{RequestCache.__name__}.register_diffusion_hooks "
+                    f"installed on Scheduler tp_rank={self.tp_rank}"
+                )
 
         self.is_initializing = False
 
@@ -759,7 +781,11 @@ class Scheduler(
             sliding_window_size=self.sliding_window_size,
         )
 
-        if effective_chunked_prefill_size is not None and self.disable_radix_cache:
+        if RequestCache:
+            self.tree_cache = OmniFlowRadixCache(params,
+                request_cache=RequestCache.get_instance(),
+            )
+        elif effective_chunked_prefill_size is not None and self.disable_radix_cache:
             if not self.is_hybrid_swa:
                 from sglang.srt.mem_cache.chunk_cache import ChunkCache
 
@@ -1254,6 +1280,7 @@ class Scheduler(
                 (PauseGenerationReqInput, self.pause_generation),
                 (ContinueGenerationReqInput, self.continue_generation),
                 (DumperControlReqInput, self.handle_dumper_control),
+                (EmbeddingLookupReqInput, self.handle_embedding_lookup),
             ]
         )
 
@@ -1721,10 +1748,20 @@ class Scheduler(
             mm_inputs.release_features()
             req.multimodal_inputs = None
 
+    def handle_embedding_lookup(
+        self,
+        recv_req: EmbeddingLookupReqInput,
+    ):
+        output_dict = self.tp_worker.model_runner.embedding_lookup(recv_req.rid, recv_req.input_ids_list, recv_req.aux_info)
+        # if self.attn_tp_rank == 0:
+        res = EmbeddingLookupReqOutput(rid=recv_req.rid, output_dict=output_dict)
+        self.send_to_tokenizer.send_output(res, recv_req)
+
     def handle_generate_request(
         self,
         recv_req: TokenizedGenerateReqInput,
     ):
+        self.tp_worker.model_runner.patch_req_info(recv_req)
         # Route: normal request / session request / session-not-found
         session_id = (
             recv_req.session_params.id if recv_req.session_params is not None else None
@@ -1754,6 +1791,7 @@ class Scheduler(
                 lora_id=recv_req.lora_id,
                 input_embeds=recv_req.input_embeds,
                 token_type_ids=recv_req.token_type_ids,
+                input_extra_infos=recv_req.input_extra_infos,
                 custom_logit_processor=recv_req.custom_logit_processor,
                 require_reasoning=recv_req.require_reasoning,
                 return_hidden_states=recv_req.return_hidden_states,
@@ -2259,6 +2297,7 @@ class Scheduler(
         if new_batch is not None:
             # Run prefill first if possible
             ret = new_batch
+            ret.filter_batch()
         else:
             # Run decode (skip for prefill-only batches)
             if (
@@ -2286,6 +2325,36 @@ class Scheduler(
         if self.pp_size > 1:
             res = min(res, self.req_to_token_pool.available_size())
         return res
+
+    def _group_first_iterator(self, l):
+        group_sizes = collect_group_specs(l)
+        group_reqs = defaultdict(list)
+        non_group_reqs = []
+        is_tp0 = self.tp_rank == 0
+
+        for req in l:
+            g_name, group_size = req.get_group_specs()
+            if g_name is not None:
+                if g_name in group_sizes:
+                    if group_sizes[g_name] != group_size and is_tp0:
+                        logger.warning(
+                            f"Group '{g_name}' has inconsistent group_size: "
+                            f"expected {group_sizes[g_name]}, got {group_size}"
+                        )
+                group_reqs[g_name].append(req)
+            else:
+                non_group_reqs.append(req)
+
+        for g_name, g_reqs in group_reqs.items():
+            expected_size = group_sizes[g_name]
+            if len(g_reqs) == expected_size:
+                logger.info(f"_group_first_iterator: Group '{g_name}' is ready, yielding {len(g_reqs)} requests")
+                yield from g_reqs
+            else:
+                if is_tp0:
+                    logger.warning(f"_group_first_iterator: Group '{g_name}' is not ready, {g_reqs=}")
+
+        yield from non_group_reqs
 
     def get_new_batch_prefill(self) -> Optional[ScheduleBatch]:
         prefill_delayer_single_pass = None
@@ -2400,7 +2469,7 @@ class Scheduler(
             running_loras = {req.lora_id for req in self.running_batch.reqs}
 
         # Get requests from the waiting queue to a new prefill batch
-        for req in self.waiting_queue:
+        for req in self._group_first_iterator(self.waiting_queue):
             if self.enable_lora and req.lora_id not in running_loras:
                 if self.enable_lora_overlap_loading:
                     # For overlapping loading of LoRA weights with computation, we will load each adapter one at a time,
@@ -2676,10 +2745,11 @@ class Scheduler(
 
                 bs = len(model_worker_batch.seq_lens)
                 future_indices = self.future_map.alloc_future_indices(bs)
-
+                self.tp_worker.model_runner.read_from_request_cache_overlap(model_worker_batch)
                 with self.forward_stream_ctx, self.record_bubble_metrics(batch):
                     self.forward_stream.wait_stream(self.schedule_stream)
                     self.future_map.resolve_future(model_worker_batch)
+                    self.tp_worker.model_runner.resolve_future_input_cache(model_worker_batch)
                     with self.record_forward_metrics(batch):
                         batch_result = self.model_worker.forward_batch_generation(
                             model_worker_batch
@@ -2732,7 +2802,8 @@ class Scheduler(
             #       we shall still keep the original outputs, e.g. next_token_ids
             #       in the GenerationBatchOutput for processing after copy_done.
             batch.output_ids = future_indices_or_next_token_ids
-
+            if not self.enable_overlap:
+                self.tp_worker.model_runner.save_output_cache(batch.reqs, batch_result.output_tensor_dict)
             # These 2 values are needed for processing the output, but the values can be
             # modified by overlap schedule. So we have to copy them here so that
             # we can use the correct values in output processing.

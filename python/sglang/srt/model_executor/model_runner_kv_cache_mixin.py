@@ -9,8 +9,9 @@ import torch
 from sglang.srt.configs.model_config import get_nsa_index_head_dim, is_deepseek_nsa
 from sglang.srt.distributed.parallel_state import get_world_group
 from sglang.srt.environ import envs
-from sglang.srt.layers.dp_attention import get_attention_tp_size
+from sglang.srt.layers.dp_attention import get_attention_tp_rank, get_attention_tp_size
 from sglang.srt.mem_cache.allocator import (
+    OmniPagedTokenToKVPoolAllocator,
     PagedTokenToKVPoolAllocator,
     TokenToKVPoolAllocator,
 )
@@ -59,6 +60,8 @@ class MemoryPoolConfig:
                 msg += f" Current value: mem_fraction_static={self.mem_fraction_static}"
             raise RuntimeError(msg)
 
+
+from sglang.srt.mem_cache.request_cache import RequestCache
 
 # the ratio of mamba cache pool size to max_running_requests
 MAMBA_CACHE_SIZE_MAX_RUNNING_REQUESTS_RATIO = 3
@@ -142,6 +145,13 @@ class ModelRunnerKVCacheMixin:
         return cell_size
 
     def profile_max_num_token(self: ModelRunner, pre_model_load_memory: int):
+        try:
+            from sglang.srt.mem_cache.request_cache import RequestCache
+        except ImportError:
+            RequestCache = None
+        if RequestCache is not None:
+            RequestCache.get_instance().kv_pool_barrier()
+
         post_model_load_memory = get_available_gpu_memory(
             self.device,
             self.gpu_id,
@@ -174,7 +184,74 @@ class ModelRunnerKVCacheMixin:
         if self.mambaish_config is not None:
             rest_memory = self.handle_max_mamba_cache(rest_memory)
 
-        return int(rest_memory * (1 << 30)) // cell_size
+        local_token_capacity = int(rest_memory * (1 << 30)) // cell_size
+
+        # 跨 role 共享 KV pool 的 page_count 协商：在本进程算出 local_token_capacity
+        # 之后，立即把它换算成 page_count 上报到 MM 端的 SlotsManager slot；
+        # 全员到齐后所有成员看到 min(proposed_i) 作为 final page_count，
+        # alloc_global_params 阶段一定不会出现 page_count mismatch。
+        #
+        # expected_member_count 推断顺序：
+        #   1) 显式 env OMNI_FLOW_KV_SYNC_EXPECTED（int）
+        #   2) 复用 OMNI_FLOW_KV_BARRIERS 的 expected（同 device barrier 的成员数
+        #      就是该 device 上 share KV pool 的 role 子进程数；与 sync 成员一致）
+        #   3) 缺省 1（单成员，不阻塞，等价旧行为）
+        if RequestCache is not None:
+            try:
+                import os as _os
+                page_size = max(int(getattr(self, "page_size", 1) or 1), 1)
+                local_page_count = max(local_token_capacity // page_size, 0)
+                if local_page_count > 0:
+                    expected = 1
+                    explicit = _os.environ.get("OMNI_FLOW_KV_SYNC_EXPECTED", "").strip()
+                    if explicit:
+                        try:
+                            expected = max(int(explicit), 1)
+                        except ValueError:
+                            expected = 1
+                    else:
+                        barriers_env = _os.environ.get("OMNI_FLOW_KV_BARRIERS", "")
+                        if barriers_env:
+                            for piece in barriers_env.split(";"):
+                                piece = piece.strip()
+                                if not piece:
+                                    continue
+                                try:
+                                    _name, exp_str = piece.rsplit(":", 1)
+                                    expected = max(expected, int(exp_str))
+                                except ValueError:
+                                    pass
+                    role = _os.environ.get("__OMNI_FLOW_ROLE__", "unknown_role")
+                    inst = _os.environ.get(
+                        "__OMNI_FLOW_INSTANCE_ID__",
+                        _os.environ.get("__OMNI_FLOW_REPLICA__", "unknown"),
+                    )
+                    dev_str = (
+                        f"cuda:{self.gpu_id}" if self.device == "cuda" else self.device
+                    )
+                    member_id = f"{role}:{inst}:{dev_str}:tp{getattr(self, 'tp_rank', 0)}"
+                    final_pc = RequestCache.get_instance().sync_global_params_page_count(
+                        name="kv_cache",
+                        page_size=page_size,
+                        device=dev_str,
+                        proposed_page_count=local_page_count,
+                        expected_member_count=expected,
+                        member_id=member_id,
+                    )
+                    if final_pc is not None and final_pc != local_page_count:
+                        logger.info(
+                            f"profile_max_num_token: page_count synced "
+                            f"local={local_page_count} -> shared={final_pc} "
+                            f"expected_members={expected}; adjusting token capacity"
+                        )
+                        local_token_capacity = final_pc * page_size
+            except Exception as _e:
+                logger.warning(
+                    f"profile_max_num_token: sync_global_params_page_count failed "
+                    f"(falling back to local-only token capacity): {_e}"
+                )
+
+        return local_token_capacity
 
     def handle_max_mamba_cache(self: ModelRunner, total_rest_memory):
         config = self.mambaish_config
@@ -541,6 +618,9 @@ class ModelRunnerKVCacheMixin:
                     head_num=self.model_config.get_num_kv_heads(
                         get_attention_tp_size()
                     ),
+                    head_ids=self.model_config.get_num_kv_head_ids(
+                        get_attention_tp_size(), get_attention_tp_rank()
+                    ),
                     head_dim=self.model_config.head_dim,
                     layer_num=self.num_effective_layers,
                     device=self.device,
@@ -619,12 +699,15 @@ class ModelRunnerKVCacheMixin:
             if self.is_hybrid_swa:
                 kwargs = {}
                 if self.is_hybrid_swa_compress:
+                    swa_head_num = max(
+                        1,
+                        self.model_config.hf_text_config.swa_num_key_value_heads
+                        // get_attention_tp_size(),
+                    )
+                    swa_heads_range = (get_attention_tp_rank() * swa_head_num , get_attention_tp_rank() * swa_head_num + 1)
                     kwargs = {
-                        "swa_head_num": max(
-                            1,
-                            self.model_config.hf_text_config.swa_num_key_value_heads
-                            // get_attention_tp_size(),
-                        ),
+                        "swa_head_num": swa_head_num,
+                        "swa_heads_range": swa_heads_range,
                         "swa_head_dim": self.model_config.hf_text_config.swa_head_dim,
                         "swa_v_head_dim": self.model_config.hf_text_config.swa_v_head_dim,
                         "v_head_dim": self.model_config.hf_text_config.v_head_dim,
@@ -637,11 +720,15 @@ class ModelRunnerKVCacheMixin:
                     head_num=self.model_config.get_num_kv_heads(
                         get_attention_tp_size()
                     ),
+                    head_ids=self.model_config.get_num_kv_head_ids(
+                        get_attention_tp_size(), get_attention_tp_rank()
+                    ),
                     head_dim=self.model_config.head_dim,
                     swa_attention_layer_ids=self.model_config.swa_attention_layer_ids,
                     full_attention_layer_ids=self.model_config.full_attention_layer_ids,
                     enable_kvcache_transpose=False,
                     device=self.device,
+                    sliding_window_size=self.model_config.sliding_window_size,
                     **kwargs,
                 )
             elif config := self.mambaish_config:
@@ -657,6 +744,9 @@ class ModelRunnerKVCacheMixin:
                     dtype=self.kv_cache_dtype,
                     head_num=self.model_config.get_num_kv_heads(
                         get_attention_tp_size()
+                    ),
+                    head_ids=self.model_config.get_num_kv_head_ids(
+                        get_attention_tp_size(), get_attention_tp_rank()
                     ),
                     head_dim=self.model_config.head_dim,
                     # if draft worker, we only need 1 attention layer's kv pool
@@ -686,6 +776,9 @@ class ModelRunnerKVCacheMixin:
                         head_num=self.model_config.get_num_kv_heads(
                             get_attention_tp_size()
                         ),
+                        head_ids=self.model_config.get_num_kv_head_ids(
+                            get_attention_tp_size(), get_attention_tp_rank()
+                        ),
                         head_dim=self.model_config.head_dim,
                         layer_num=self.num_effective_layers,
                         device=self.device,
@@ -705,6 +798,9 @@ class ModelRunnerKVCacheMixin:
                         head_num=self.model_config.get_num_kv_heads(
                             get_attention_tp_size()
                         ),
+                        head_ids=self.model_config.get_num_kv_head_ids(
+                            get_attention_tp_size(), get_attention_tp_rank()
+                        ),
                         head_dim=self.model_config.head_dim,
                         layer_num=self.num_effective_layers,
                         device=self.device,
@@ -720,7 +816,17 @@ class ModelRunnerKVCacheMixin:
         # Initialize token_to_kv_pool_allocator
         need_sort = self.server_args.disaggregation_mode in ("decode", "prefill")
         if self.token_to_kv_pool_allocator is None:
-            if _is_npu and (
+            if RequestCache:
+                self.token_to_kv_pool_allocator = OmniPagedTokenToKVPoolAllocator(
+                    self.max_total_num_tokens,
+                    page_size=self.page_size,
+                    dtype=self.kv_cache_dtype,
+                    device=self.device,
+                    kvcache=self.token_to_kv_pool,
+                    need_sort=need_sort,
+                    request_cache=RequestCache.get_instance(),
+                )
+            elif _is_npu and (
                 self.server_args.attention_backend == "ascend"
                 or self.hybrid_gdn_config is not None
             ):

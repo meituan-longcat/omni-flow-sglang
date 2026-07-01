@@ -194,6 +194,8 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
             page_size=page_size,
             dtype=dtype,
             layer_num=layer_num,
+            head_num=1,
+            head_dim=kv_lora_rank + qk_rope_head_dim,
             device=device,
             enable_memory_saver=enable_memory_saver,
             start_layer=start_layer,

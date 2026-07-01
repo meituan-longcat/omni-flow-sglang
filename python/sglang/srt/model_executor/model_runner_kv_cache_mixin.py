@@ -196,7 +196,14 @@ class ModelRunnerKVCacheMixin:
         #   2) 复用 OMNI_FLOW_KV_BARRIERS 的 expected（同 device barrier 的成员数
         #      就是该 device 上 share KV pool 的 role 子进程数；与 sync 成员一致）
         #   3) 缺省 1（单成员，不阻塞，等价旧行为）
-        if RequestCache is not None:
+        # sync_global_params_page_count 仅在 MM-backed KV cache (enable_request_cache==2
+        # 且 mm_kv_cache_enabled) 时需要; NPU 无 IPC handle 时 mm_kv_cache_enabled=False,
+        # 跳过跨 role page_count 协商, 各 role 用本地 page_count.
+        if (
+            RequestCache is not None
+            and RequestCache.get_instance().enable_request_cache == 2
+            and RequestCache.get_instance().mm_kv_cache_enabled
+        ):
             try:
                 import os as _os
                 page_size = max(int(getattr(self, "page_size", 1) or 1), 1)
@@ -815,8 +822,15 @@ class ModelRunnerKVCacheMixin:
 
         # Initialize token_to_kv_pool_allocator
         need_sort = self.server_args.disaggregation_mode in ("decode", "prefill")
+        # OmniPagedTokenToKVPoolAllocator 依赖 MM-backed KV cache (enable_request_cache==2
+        # 且 mm_kv_cache_enabled); NPU 无 IPC handle 时走标准 NPU allocator.
+        _use_omni_allocator = (
+            RequestCache is not None
+            and RequestCache.get_instance().enable_request_cache == 2
+            and RequestCache.get_instance().mm_kv_cache_enabled
+        )
         if self.token_to_kv_pool_allocator is None:
-            if RequestCache:
+            if _use_omni_allocator:
                 self.token_to_kv_pool_allocator = OmniPagedTokenToKVPoolAllocator(
                     self.max_total_num_tokens,
                     page_size=self.page_size,

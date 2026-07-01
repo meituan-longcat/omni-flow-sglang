@@ -33,7 +33,12 @@ class NPUPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
         seq_lens_cpu: torch.Tensor,
         last_loc: torch.Tensor,
         extend_num_tokens: int,
+        **kwargs,
     ):
+        # NOTE: 必须保留 **kwargs 以对齐基类 PagedTokenToKVPoolAllocator.alloc_extend
+        # 的签名。调用方 alloc_paged_token_slots_extend (mem_cache/common.py) 会传入
+        # reqs=batch.reqs 等新增关键字参数，缺少 **kwargs 会抛
+        # TypeError: ... got an unexpected keyword argument 'reqs'。
         if self.debug_mode:
             assert torch.all(
                 (last_loc + 1) % self.page_size == prefix_lens % self.page_size
@@ -98,7 +103,10 @@ class NPUPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
         seq_lens: torch.Tensor,
         seq_lens_cpu: torch.Tensor,
         last_loc: torch.Tensor,
+        **kwargs,
     ):
+        # NOTE: 同 alloc_extend，保留 **kwargs 对齐基类签名，避免调用方传入
+        # 新增关键字参数时抛 TypeError。
         if self.debug_mode:
             assert torch.all(
                 (last_loc + 2) % self.page_size == seq_lens % self.page_size

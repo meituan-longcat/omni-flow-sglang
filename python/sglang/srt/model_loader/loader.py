@@ -866,7 +866,7 @@ class DefaultModelLoader(BaseModelLoader):
                 mgr.mark_owned_weights_loaded(owned_shared_weights)
         else:
             model.load_weights(weights)
-
+    
         for _, module in model.named_modules():
             quant_method = getattr(module, "quant_method", None)
             if quant_method is not None:

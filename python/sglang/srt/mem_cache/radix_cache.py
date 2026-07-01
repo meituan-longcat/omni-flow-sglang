@@ -999,6 +999,31 @@ class OmniFlowRadixCache(BasePrefixCache):
         kv_committed_len = req.pop_committed_kv_cache()
         self.request_cache.publish_finished_req(req, kv_committed_len)
 
+        # Free the KV cache tokens from the allocator.
+        #
+        # OmniFlowRadixCache does not maintain a radix tree (unlike RadixCache
+        # which inserts tokens into the tree as "evictable"). When a request
+        # finishes, all of its KV cache slots must be freed explicitly here.
+        #
+        # Without this, token_to_kv_pool_allocator leaks the slots. The leak is
+        # hidden when OmniPagedTokenToKVPoolAllocator is used (available_size()
+        # always returns self.size), but becomes visible with standard
+        # allocators such as NPUPagedTokenToKVPoolAllocator (used when
+        # OMNI_FLOW_SHARED_WEIGHT=0 on NPU), which track actual slot usage.
+        #
+        # This mirrors the self.disable path in RadixCache.cache_finished_req,
+        # but also frees over-allocated tokens because release_kv_cache()
+        # returns early after req.req_pool_idx is set to None below (see the
+        # FIXME comment in release_kv_cache about SessionAwareCache).
+        if req.req_pool_idx is not None:
+            kv_indices = self.req_to_token_pool.req_to_token[
+                req.req_pool_idx, : req.kv_allocated_len
+            ]
+            self.token_to_kv_pool_allocator.free(kv_indices)
+            # Mark over-allocated KV as freed to keep the
+            # kv_committed_freed == kv_overallocated_freed invariant.
+            req.pop_overallocated_kv_cache()
+
         # Remove req slot, release the cache lock.
         # NOTE: ReqToTokenPool.free now takes the Req itself (not req_pool_idx);
         # it reads req.req_pool_idx internally and resets it to None.

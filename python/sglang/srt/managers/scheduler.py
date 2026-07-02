@@ -781,7 +781,23 @@ class Scheduler(
             sliding_window_size=self.sliding_window_size,
         )
 
-        if RequestCache:
+        # OmniFlowRadixCache relies on MM-backed KV cache (mm_kv_cache_enabled).
+        # When KV cache is locally allocated (e.g., NPU with OMNI_FLOW_SHARED_WEIGHT=0),
+        # omni_flow pre-computed slots are empty, so OmniFlowRadixCache.match_prefix
+        # returns empty prefix_indices — i.e., no prefix caching at all.  In that case
+        # fall back to sglang's native RadixCache which does real token-based prefix
+        # matching and LRU eviction through the standard allocator.
+        #
+        # This mirrors the allocator fallback logic in model_runner_kv_cache_mixin.py
+        # (_use_omni_allocator), keeping radix-cache and allocator selection aligned.
+        # An explicit env var OMNI_FLOW_NATIVE_RADIX_CACHE=1 can force the fallback
+        # even when MM-backed KV cache is available (for testing / debugging).
+        _use_omni_radix_cache = (
+            RequestCache is not None
+            and RequestCache.get_instance().enable_request_cache == 2
+            and RequestCache.get_instance().mm_kv_cache_enabled
+        )
+        if _use_omni_radix_cache:
             self.tree_cache = OmniFlowRadixCache(params,
                 request_cache=RequestCache.get_instance(),
             )

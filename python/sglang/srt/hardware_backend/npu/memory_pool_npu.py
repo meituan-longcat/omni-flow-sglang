@@ -1,4 +1,4 @@
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, List, Optional, Tuple
 
 import torch
 import torch_npu
@@ -31,7 +31,19 @@ class NPUMHATokenToKVPool(MHATokenToKVPool):
         end_layer: Optional[int] = None,
         enable_alt_stream: bool = True,
         enable_kv_cache_copy: bool = False,
+        layer_ids: List[int] = None,
+        head_ids: Tuple[int, int] = None,
     ):
+        # ``head_ids`` / ``layer_ids`` are part of the base ``MHATokenToKVPool``
+        # API and ``model_runner_kv_cache_mixin._init_pools`` passes
+        # ``head_ids=self.model_config.get_num_kv_head_ids(...)`` on every MHA
+        # path (GPU + NPU). The NPU buffer allocation in ``_create_buffers``
+        # below uses ``self.head_num`` directly and ignores ``head_ids``, so we
+        # only need to accept + forward them to the base class (which stores
+        # them on ``self.head_ids`` / ``self.layer_ids`` for TP bookkeeping and
+        # any downstream reader). Without this the NPU ascend standard-MHA
+        # branch raises ``TypeError: ... got an unexpected keyword argument
+        # 'head_ids'``.
         self.use_fia = get_bool_env_var("ASCEND_USE_FIA", "False")
         super().__init__(
             size=size,
@@ -46,6 +58,8 @@ class NPUMHATokenToKVPool(MHATokenToKVPool):
             end_layer=end_layer,
             enable_alt_stream=enable_alt_stream,
             enable_kv_cache_copy=enable_kv_cache_copy,
+            layer_ids=layer_ids,
+            head_ids=head_ids,
         )
 
     def _create_buffers(self):

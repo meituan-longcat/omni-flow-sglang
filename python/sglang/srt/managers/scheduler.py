@@ -2802,7 +2802,14 @@ class Scheduler(
             #       we shall still keep the original outputs, e.g. next_token_ids
             #       in the GenerationBatchOutput for processing after copy_done.
             batch.output_ids = future_indices_or_next_token_ids
-            if not self.enable_overlap:
+            # NOTE(omni_flow): request-cache 的 output_cache_dict 走本地直连
+            # (resolve_future_input_cache 在下一 iter 的 run_batch 起始处直接从
+            # req.output_cache_dict 读上一步 embs 作为 decode input)，不经过
+            # future_map 缓冲。overlap 分支的 pop_and_process 在 *下一个*
+            # run_batch 之后才发生，如果只在非 overlap 时 save，overlap decode
+            # 首次 resolve 就会 KeyError。因此这里两种路径都必须 save。
+            # 前置 guard 保持原语义：prefill-only 等分支 output_tensor_dict 为 None。
+            if batch_result.output_tensor_dict is not None:
                 self.tp_worker.model_runner.save_output_cache(batch.reqs, batch_result.output_tensor_dict)
             # These 2 values are needed for processing the output, but the values can be
             # modified by overlap schedule. So we have to copy them here so that

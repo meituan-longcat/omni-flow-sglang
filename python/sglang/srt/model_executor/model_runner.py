@@ -2692,7 +2692,10 @@ class ModelRunner(ModelRunnerKVCacheMixin):
                 request_cache_input = forward_batch.request_cache_input
                 input_buffer_tensor_map = RequestCache.get_instance().input_buffer_tensor_map
                 for key, value in input_buffer_tensor_map.items():
-                    value[:raw_bs].copy_(request_cache_input[key], non_blocking=True)
+                    src = request_cache_input.get(key)
+                    if src is None:
+                        continue
+                    value[:raw_bs].copy_(src, non_blocking=True)
                     part_value = value[:bs]
                     ret_tensor_dict[key] = part_value
                 setattr(forward_batch, f"request_cache_input", ret_tensor_dict)

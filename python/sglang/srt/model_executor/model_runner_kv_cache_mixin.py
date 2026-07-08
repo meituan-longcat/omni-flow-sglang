@@ -149,7 +149,7 @@ class ModelRunnerKVCacheMixin:
             from sglang.srt.mem_cache.request_cache import RequestCache
         except ImportError:
             RequestCache = None
-        if RequestCache is not None:
+        if RequestCache is not None and self.server_args.enable_omni_kv_cache:
             RequestCache.get_instance().kv_pool_barrier()
 
         post_model_load_memory = get_available_gpu_memory(
@@ -196,7 +196,7 @@ class ModelRunnerKVCacheMixin:
         #      见 deploy/launch/kv_barrier_planner.plan_kv_sync_expected）
         #   2) 复用 OMNI_FLOW_KV_BARRIERS 的 expected（同 device barrier 的成员数）
         #   3) 缺省 1（单成员，不阻塞，等价旧行为）
-        if RequestCache is not None:
+        if RequestCache is not None and self.server_args.enable_omni_kv_cache:
             try:
                 import os as _os
                 page_size = max(int(getattr(self, "page_size", 1) or 1), 1)
@@ -816,7 +816,7 @@ class ModelRunnerKVCacheMixin:
         # Initialize token_to_kv_pool_allocator
         need_sort = self.server_args.disaggregation_mode in ("decode", "prefill")
         if self.token_to_kv_pool_allocator is None:
-            if RequestCache:
+            if RequestCache and self.server_args.enable_omni_kv_cache:
                 self.token_to_kv_pool_allocator = OmniPagedTokenToKVPoolAllocator(
                     self.max_total_num_tokens,
                     page_size=self.page_size,

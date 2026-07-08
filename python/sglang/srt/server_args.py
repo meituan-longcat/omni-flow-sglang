@@ -741,6 +741,12 @@ class ServerArgs:
     # For forward hooks
     forward_hooks: Optional[List[dict[str, Any]]] = None
     enable_request_cache: bool = False
+    # 外部 MM-backed 全局 KV pool 开关（omni_flow 专用）。与 enable_request_cache
+    # 正交：enable_request_cache 只管 request_cache 的输入/输出 param buffer（含
+    # history_info 多轮 history）；enable_omni_kv_cache 单独控制 KV 是否走
+    # OmniFlowRadixCache + OmniPagedTokenToKVPoolAllocator（跨 role 共享前缀 KV）。
+    # 关闭时 sglang 用自带 RadixCache/allocator 维持内部 KV 管理。
+    enable_omni_kv_cache: bool = False
     request_cache_config: str = "{}"
 
     def __post_init__(self):
@@ -5973,6 +5979,14 @@ class ServerArgs:
             "--enable-request-cache",
             type=int,
             help="request_cache_size. Default is 0.",
+            default=0,
+        )
+        parser.add_argument(
+            "--enable-omni-kv-cache",
+            type=int,
+            help="Enable omni_flow external MM-backed global KV pool "
+                 "(OmniFlowRadixCache + OmniPagedTokenToKVPoolAllocator). "
+                 "Orthogonal to --enable-request-cache. Default is 0.",
             default=0,
         )
         parser.add_argument(

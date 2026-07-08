@@ -192,9 +192,9 @@ class ModelRunnerKVCacheMixin:
         # alloc_global_params 阶段一定不会出现 page_count mismatch。
         #
         # expected_member_count 推断顺序：
-        #   1) 显式 env OMNI_FLOW_KV_SYNC_EXPECTED（int）
-        #   2) 复用 OMNI_FLOW_KV_BARRIERS 的 expected（同 device barrier 的成员数
-        #      就是该 device 上 share KV pool 的 role 子进程数；与 sync 成员一致）
+        #   1) OMNI_FLOW_KV_SYNC_EXPECTED_AUTO（启动层按共享 MM 自动推算并注入，
+        #      见 deploy/launch/kv_barrier_planner.plan_kv_sync_expected）
+        #   2) 复用 OMNI_FLOW_KV_BARRIERS 的 expected（同 device barrier 的成员数）
         #   3) 缺省 1（单成员，不阻塞，等价旧行为）
         if RequestCache is not None:
             try:
@@ -203,10 +203,10 @@ class ModelRunnerKVCacheMixin:
                 local_page_count = max(local_token_capacity // page_size, 0)
                 if local_page_count > 0:
                     expected = 1
-                    explicit = _os.environ.get("OMNI_FLOW_KV_SYNC_EXPECTED", "").strip()
-                    if explicit:
+                    auto = _os.environ.get("OMNI_FLOW_KV_SYNC_EXPECTED_AUTO", "").strip()
+                    if auto:
                         try:
-                            expected = max(int(explicit), 1)
+                            expected = max(int(auto), 1)
                         except ValueError:
                             expected = 1
                     else:

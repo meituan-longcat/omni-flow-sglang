@@ -517,7 +517,7 @@ class ModelRunner(ModelRunnerKVCacheMixin):
             else None
         )
         self.enable_overlap = not server_args.disable_overlap_schedule
-        if self.server_args.enable_request_cache:
+        if self.server_args.enable_request_cache or self.server_args.enable_omni_kv_cache:
             if RequestCache is None:
                 raise RuntimeError(
                     "enable_request_cache is set but RequestCache failed to load. "
@@ -2655,12 +2655,6 @@ class ModelRunner(ModelRunnerKVCacheMixin):
     def read_from_request_cache(self, forward_batch, bs, prefix_lens, extend_lens, reqs, new_output_dict:bool=False):
         if self.server_args.enable_request_cache:
                 RequestCache.get_instance().read_from_request_cache(forward_batch, bs, prefix_lens, extend_lens, reqs,new_output_dict)
-
-    def forward_postprocess_for_pd_decode(self, req: Req, output_id, hidden_states):
-        if self.server_args.enable_request_cache <= 0:
-            return output_id
-        else:
-            return RequestCache.get_instance().forward_postprocess_for_pd_decode(req, output_id, hidden_states)
 
     def write_to_request_cache(self, bs, prefix_lens, extend_lens, reqs, ids, output_tensor_dict):
         if self.server_args.enable_request_cache:

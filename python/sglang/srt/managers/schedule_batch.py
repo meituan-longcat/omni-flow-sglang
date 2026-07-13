@@ -2019,7 +2019,10 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     def check_decode_mem(self, selected_indices: Optional[List[int]] = None):
         server_args = get_global_server_args()
         # TODO @xiaobin retract
-        if server_args.enable_request_cache:
+        # 外部 MM-backed KV pool（enable_omni_kv_cache）时 KV 由 MM 管理，跳过
+        # sglang 本地 allocator 的可用量校验。仅 param buffer 的 enable_request_cache
+        # （KV 走 sglang 自带 allocator）仍需走下方真实校验。
+        if server_args.enable_omni_kv_cache:
             return True
         num_tokens = self.new_tokens_required_next_decode(selected_indices)
         evict_from_tree_cache(self.tree_cache, num_tokens)

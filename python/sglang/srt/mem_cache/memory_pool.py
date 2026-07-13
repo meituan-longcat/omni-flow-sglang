@@ -209,7 +209,7 @@ def _alloc_kv_cache(sub_names, layer_ids, page_count, page_size, head_ids, dtype
         layer_ids = [layer_ids]
 
     from sglang.srt.mem_cache.request_cache import RequestCache
-    if RequestCache and RequestCache.get_instance().enable_request_cache == 2:
+    if RequestCache and getattr(RequestCache.get_instance(), "enable_omni_kv_cache", False):
         tensor, _actual_page_count = RequestCache.get_instance().alloc_global_params("kv_cache",
             sub_names,
             layer_ids,
@@ -239,7 +239,7 @@ def _alloc_kv_cache(sub_names, layer_ids, page_count, page_size, head_ids, dtype
 
 def _free_kv_cache(tensor_list):
     from sglang.srt.mem_cache.request_cache import RequestCache
-    if RequestCache and RequestCache.get_instance().enable_request_cache == 2:
+    if RequestCache and getattr(RequestCache.get_instance(), "enable_omni_kv_cache", False):
         RequestCache.get_instance().free_global_params("kv_cache", tensor_list)
     else:
         del tensor_list

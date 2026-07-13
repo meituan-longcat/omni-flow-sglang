@@ -444,7 +444,9 @@ class Scheduler(
         # we call it. Used by the diffusion-role LLM-backbone path to
         # attach ``forward_for_diffusion`` / ``diffusion_backbone_ping``
         # without modifying Scheduler source code.
-        if RequestCache:
+        if RequestCache and (
+            server_args.enable_request_cache or server_args.enable_omni_kv_cache
+        ):
             request_cache = RequestCache.get_instance()
             if hasattr(request_cache, "register_diffusion_hooks"):
                 getattr(RequestCache, "register_diffusion_hooks")(self)
@@ -781,7 +783,7 @@ class Scheduler(
             sliding_window_size=self.sliding_window_size,
         )
 
-        if RequestCache:
+        if RequestCache and server_args.enable_omni_kv_cache:
             self.tree_cache = OmniFlowRadixCache(params,
                 request_cache=RequestCache.get_instance(),
             )

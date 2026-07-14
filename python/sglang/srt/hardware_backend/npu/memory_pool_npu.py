@@ -1,4 +1,4 @@
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, List, Optional, Tuple
 
 import torch
 import torch_npu
@@ -31,6 +31,8 @@ class NPUMHATokenToKVPool(MHATokenToKVPool):
         end_layer: Optional[int] = None,
         enable_alt_stream: bool = True,
         enable_kv_cache_copy: bool = False,
+        layer_ids: List[int] = None,
+        head_ids: Tuple[int, int] = None,
     ):
         self.use_fia = get_bool_env_var("ASCEND_USE_FIA", "False")
         super().__init__(
@@ -46,6 +48,8 @@ class NPUMHATokenToKVPool(MHATokenToKVPool):
             end_layer=end_layer,
             enable_alt_stream=enable_alt_stream,
             enable_kv_cache_copy=enable_kv_cache_copy,
+            layer_ids=layer_ids,
+            head_ids=head_ids,
         )
 
     def _create_buffers(self):
@@ -194,6 +198,8 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
             page_size=page_size,
             dtype=dtype,
             layer_num=layer_num,
+            head_num=1,
+            head_dim=kv_lora_rank + qk_rope_head_dim,
             device=device,
             enable_memory_saver=enable_memory_saver,
             start_layer=start_layer,

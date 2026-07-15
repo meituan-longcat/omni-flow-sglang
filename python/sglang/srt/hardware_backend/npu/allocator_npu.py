@@ -33,6 +33,7 @@ class NPUPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
         seq_lens_cpu: torch.Tensor,
         last_loc: torch.Tensor,
         extend_num_tokens: int,
+        **kwargs,
     ):
         if self.debug_mode:
             assert torch.all(
@@ -98,6 +99,7 @@ class NPUPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
         seq_lens: torch.Tensor,
         seq_lens_cpu: torch.Tensor,
         last_loc: torch.Tensor,
+        **kwargs,
     ):
         if self.debug_mode:
             assert torch.all(

@@ -3208,9 +3208,24 @@ class Scheduler(
 
     def handle_rpc_request(self, recv_req: RpcReqInput):
         # Handle RPC requests
-        logger.info(
-            f"handle_rpc_request: {recv_req.method}, param: {recv_req.parameters}"
-        )
+        # NOTE: 不再打印完整的 recv_req.parameters —— 对于
+        # forward_for_diffusion 等 RPC，参数里带有大量 tensor / IPC 元信息
+        # （image_embeds、vae_latents 等），逐帧打印会在日志里产生巨量输出，
+        # 严重拖慢推理速度。这里只打印方法名和参数的 key，调试时如需详细
+        # 内容可临时改为 logger.debug 并打开对应日志级别。
+        if logger.isEnabledFor(logging.DEBUG):
+            logger.debug(
+                f"handle_rpc_request: {recv_req.method}, param: {recv_req.parameters}"
+            )
+        else:
+            param_keys = (
+                list(recv_req.parameters.keys())
+                if recv_req.parameters is not None
+                else None
+            )
+            logger.info(
+                f"handle_rpc_request: {recv_req.method}, param_keys: {param_keys}"
+            )
 
         success = True
         exec = None

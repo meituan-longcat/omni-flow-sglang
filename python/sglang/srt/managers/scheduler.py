@@ -444,7 +444,9 @@ class Scheduler(
         # we call it. Used by the diffusion-role LLM-backbone path to
         # attach ``forward_for_diffusion`` / ``diffusion_backbone_ping``
         # without modifying Scheduler source code.
-        if RequestCache:
+        if RequestCache and (
+            server_args.enable_request_cache or server_args.enable_omni_kv_cache
+        ):
             request_cache = RequestCache.get_instance()
             if hasattr(request_cache, "register_diffusion_hooks"):
                 getattr(RequestCache, "register_diffusion_hooks")(self)
@@ -781,7 +783,7 @@ class Scheduler(
             sliding_window_size=self.sliding_window_size,
         )
 
-        if RequestCache:
+        if RequestCache and server_args.enable_omni_kv_cache:
             self.tree_cache = OmniFlowRadixCache(params,
                 request_cache=RequestCache.get_instance(),
             )
@@ -2802,7 +2804,9 @@ class Scheduler(
             #       we shall still keep the original outputs, e.g. next_token_ids
             #       in the GenerationBatchOutput for processing after copy_done.
             batch.output_ids = future_indices_or_next_token_ids
-            if not self.enable_overlap:
+            # overlap decode 下一 iter 的 resolve_future_input_cache 从
+            # req.output_cache_dict 读上一步 embs，必须在这里同步 save。
+            if self.enable_overlap and batch_result.output_tensor_dict is not None:
                 self.tp_worker.model_runner.save_output_cache(batch.reqs, batch_result.output_tensor_dict)
             # These 2 values are needed for processing the output, but the values can be
             # modified by overlap schedule. So we have to copy them here so that
@@ -3204,9 +3208,24 @@ class Scheduler(
 
     def handle_rpc_request(self, recv_req: RpcReqInput):
         # Handle RPC requests
-        logger.info(
-            f"handle_rpc_request: {recv_req.method}, param: {recv_req.parameters}"
-        )
+        # NOTE: 不再打印完整的 recv_req.parameters —— 对于
+        # forward_for_diffusion 等 RPC，参数里带有大量 tensor / IPC 元信息
+        # （image_embeds、vae_latents 等），逐帧打印会在日志里产生巨量输出，
+        # 严重拖慢推理速度。这里只打印方法名和参数的 key，调试时如需详细
+        # 内容可临时改为 logger.debug 并打开对应日志级别。
+        if logger.isEnabledFor(logging.DEBUG):
+            logger.debug(
+                f"handle_rpc_request: {recv_req.method}, param: {recv_req.parameters}"
+            )
+        else:
+            param_keys = (
+                list(recv_req.parameters.keys())
+                if recv_req.parameters is not None
+                else None
+            )
+            logger.info(
+                f"handle_rpc_request: {recv_req.method}, param_keys: {param_keys}"
+            )
 
         success = True
         exec = None

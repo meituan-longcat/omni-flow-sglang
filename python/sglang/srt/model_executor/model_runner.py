@@ -517,7 +517,7 @@ class ModelRunner(ModelRunnerKVCacheMixin):
             else None
         )
         self.enable_overlap = not server_args.disable_overlap_schedule
-        if self.server_args.enable_request_cache:
+        if self.server_args.enable_request_cache or self.server_args.enable_omni_kv_cache:
             if RequestCache is None:
                 raise RuntimeError(
                     "enable_request_cache is set but RequestCache failed to load. "
@@ -2656,12 +2656,6 @@ class ModelRunner(ModelRunnerKVCacheMixin):
         if self.server_args.enable_request_cache:
                 RequestCache.get_instance().read_from_request_cache(forward_batch, bs, prefix_lens, extend_lens, reqs,new_output_dict)
 
-    def forward_postprocess_for_pd_decode(self, req: Req, output_id, hidden_states):
-        if self.server_args.enable_request_cache <= 0:
-            return output_id
-        else:
-            return RequestCache.get_instance().forward_postprocess_for_pd_decode(req, output_id, hidden_states)
-
     def write_to_request_cache(self, bs, prefix_lens, extend_lens, reqs, ids, output_tensor_dict):
         if self.server_args.enable_request_cache:
             return RequestCache.get_instance().write_to_request_cache(bs, prefix_lens, extend_lens, reqs, ids, output_tensor_dict,)
@@ -2692,7 +2686,10 @@ class ModelRunner(ModelRunnerKVCacheMixin):
                 request_cache_input = forward_batch.request_cache_input
                 input_buffer_tensor_map = RequestCache.get_instance().input_buffer_tensor_map
                 for key, value in input_buffer_tensor_map.items():
-                    value[:raw_bs].copy_(request_cache_input[key], non_blocking=True)
+                    src = request_cache_input.get(key)
+                    if src is None:
+                        continue
+                    value[:raw_bs].copy_(src, non_blocking=True)
                     part_value = value[:bs]
                     ret_tensor_dict[key] = part_value
                 setattr(forward_batch, f"request_cache_input", ret_tensor_dict)

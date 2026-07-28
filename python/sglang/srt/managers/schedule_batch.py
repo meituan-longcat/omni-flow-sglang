@@ -673,6 +673,29 @@ class Req(ReqDllmMixin):
         self.session = session
         self.input_embeds = input_embeds
         self.input_extra_infos = input_extra_infos
+        _extra = (
+            input_extra_infos[0]
+            if isinstance(input_extra_infos, list) and input_extra_infos
+            else input_extra_infos
+        )
+        _raw_atomic_ranges = (
+            (_extra or {}).get("prefill_atomic_ranges", [])
+            if isinstance(_extra, dict)
+            else []
+        )
+        self.prefill_atomic_ranges = []
+        _previous_end = 0
+        for _index, _range in enumerate(_raw_atomic_ranges):
+            if not isinstance(_range, (list, tuple)) or len(_range) != 2:
+                raise ValueError(f"invalid prefill atomic range {_index}: {_range!r}")
+            _start, _end = int(_range[0]), int(_range[1])
+            if not (0 <= _previous_end <= _start < _end):
+                raise ValueError(
+                    f"overlapping or unsorted prefill atomic range {_index}: "
+                    f"[{_start},{_end}) previous_end={_previous_end}"
+                )
+            self.prefill_atomic_ranges.append((_start, _end))
+            _previous_end = _end
         # Per-request bag of extra info filled in during scheduling/sampling
         # (e.g. omni_flow's request_cache writes output tensor metadata here).
         # Surfaced back to the user via the output dict.

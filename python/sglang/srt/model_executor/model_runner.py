@@ -2652,6 +2652,10 @@ class ModelRunner(ModelRunnerKVCacheMixin):
         if self.server_args.enable_request_cache:
             RequestCache.get_instance().read_from_request_cache_wrapper(forward_batch, new_output_dict)
             
+    def finish_request_cache_forward(self, forward_batch):
+        if self.server_args.enable_request_cache:
+            RequestCache.get_instance().finish_forward(forward_batch)
+
     def read_from_request_cache(self, forward_batch, bs, prefix_lens, extend_lens, reqs, new_output_dict:bool=False):
         if self.server_args.enable_request_cache:
                 RequestCache.get_instance().read_from_request_cache(forward_batch, bs, prefix_lens, extend_lens, reqs,new_output_dict)
@@ -2849,6 +2853,7 @@ class ModelRunner(ModelRunnerKVCacheMixin):
                     reinit_attn_backend,
                     split_forward_count,
                 )
+        self.finish_request_cache_forward(forward_batch)
         output.expert_distribution_metrics = recorder_outputs.get("metrics")
 
         # Copy cached routing experts' buffers back to CPU cache

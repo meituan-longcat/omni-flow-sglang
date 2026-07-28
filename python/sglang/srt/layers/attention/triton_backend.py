@@ -234,25 +234,31 @@ class TritonAttnBackend(AttentionBackend):
         )
 
     def _build_extend_custom_mask(self, forward_batch, qo_indptr, bs):
-        """Ask the omni_flow RequestCache for a model-specific extend
-        custom_mask, or return ``(None, None)`` (default causal path).
+        """Build a model-specific extend mask.
 
-        Reached through the dynamic shim ``sglang.srt.mem_cache.request_cache``
-        (loaded from omni_flow via ``REQUEST_CACHE_MODULE_PATH``), so this fork
-        keeps zero static omni_flow imports. When request_cache is disabled /
-        unavailable, or no builder is registered, falls back to causal.
+        Batches carrying ``request_cache_input`` explicitly require a custom
+        mask. They must fail fast instead of silently degrading to global causal
+        or bidirectional attention.
         """
+        request_cache_input = getattr(forward_batch, "request_cache_input", None) or {}
+        required = bool(request_cache_input.get("custom_mask_required", False))
         try:
             from sglang.srt.mem_cache.request_cache import RequestCache as _RC
-        except Exception:
+        except Exception as exc:
+            if required:
+                raise RuntimeError("required custom-mask RequestCache unavailable") from exc
             return None, None
         if _RC is None or not _RC.has_instance():
+            if required:
+                raise RuntimeError("required custom-mask RequestCache has no instance")
             return None, None
         inst = _RC.get_instance()
         builder = getattr(inst, "build_extend_custom_mask", None)
         if builder is None:
+            if required:
+                raise RuntimeError("RequestCache has no custom-mask builder dispatcher")
             return None, None
-        return builder(
+        mask, mask_indptr = builder(
             forward_batch,
             qo_indptr,
             bs,
@@ -260,6 +266,9 @@ class TritonAttnBackend(AttentionBackend):
             mask_indptr_buf=self.mask_indptr,
             enable_deterministic=getattr(self, "enable_deterministic", False),
         )
+        if required and (mask is None or mask_indptr is None):
+            raise RuntimeError("required extend custom mask was not built")
+        return mask, mask_indptr
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         """Init auxiliary variables for triton attention backend."""

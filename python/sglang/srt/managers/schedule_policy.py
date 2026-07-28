@@ -596,6 +596,36 @@ class PrefillAdder:
             else AddReqResult.CONTINUE
         )
 
+    @staticmethod
+    def _align_chunk_to_atomic_ranges(
+        req: Req, prefix_len: int, proposed: int, available: int
+    ) -> int:
+        """Move a chunk seam out of model-declared indivisible attention blocks."""
+        proposed = max(0, min(int(proposed), int(available)))
+        target = int(prefix_len) + proposed
+        ranges = getattr(req, "prefill_atomic_ranges", None) or []
+        previous_end = 0
+        for index, item in enumerate(ranges):
+            if not isinstance(item, (list, tuple)) or len(item) != 2:
+                raise ValueError(f"invalid prefill atomic range {index}: {item!r}")
+            start, end = int(item[0]), int(item[1])
+            if not (previous_end <= start < end):
+                raise ValueError(
+                    f"overlapping or unsorted prefill atomic range {index}: "
+                    f"[{start},{end}) previous_end={previous_end}"
+                )
+            previous_end = end
+            if start < int(prefix_len) < end:
+                # A previous seam already split an atomic block. Continuing from
+                # here cannot repair the missing bidirectional KV dependencies.
+                return 0
+            if start < target < end:
+                if int(prefix_len) < start:
+                    return start - int(prefix_len)
+                required = end - int(prefix_len)
+                return required if required <= int(available) else 0
+        return proposed
+
     def add_chunked_req(self, req: Req):
         if self.dllm_config is not None:
             _rem_tokens = self._get_dllm_remain_tokens()
@@ -607,7 +637,16 @@ class PrefillAdder:
                 _rem_tokens = self.rem_chunk_tokens
 
         truncated = req.extend_input_len > _rem_tokens
-        req.set_extend_input_len(min(req.extend_input_len, _rem_tokens))
+        _chunk_len = self._align_chunk_to_atomic_ranges(
+            req,
+            len(req.prefix_indices),
+            min(req.extend_input_len, _rem_tokens),
+            _rem_tokens,
+        )
+        if _chunk_len <= 0:
+            raise RuntimeError("prefill atomic block exceeds chunk token budget")
+        truncated = req.extend_input_len > _chunk_len
+        req.set_extend_input_len(_chunk_len)
         req.fill_ids = req.fill_ids[: len(req.prefix_indices) + req.extend_input_len]
         self.can_run_list.append(req)
         self._update_prefill_budget(
@@ -717,8 +756,14 @@ class PrefillAdder:
             # Chunked prefill
             trunc_len = self.rem_chunk_tokens
 
+            trunc_len = self._align_chunk_to_atomic_ranges(
+                req, len(req.prefix_indices), trunc_len, self.rem_chunk_tokens
+            )
+            if trunc_len <= 0:
+                return AddReqResult.OTHER
+
             req.set_extend_input_len(trunc_len)
-            req.fill_ids = req.fill_ids[:trunc_len]
+            req.fill_ids = req.fill_ids[: len(req.prefix_indices) + trunc_len]
             self.can_run_list.append(req)
             self.new_chunked_req = req
             self._update_prefill_budget(0, trunc_len, 0)
@@ -830,6 +875,22 @@ class PrefillAdder:
                         trunc_len = truncation_align_size * (
                             trunc_len // truncation_align_size
                         )
+
+                trunc_len = self._align_chunk_to_atomic_ranges(
+                    req, prefix_len, trunc_len, self.rem_chunk_tokens
+                )
+                if trunc_len <= 0:
+                    return AddReqResult.OTHER
+                if (
+                    truncation_align_size is not None
+                    and (prefix_len + trunc_len) % truncation_align_size != 0
+                ):
+                    raise ValueError(
+                        "prefill atomic boundary is incompatible with "
+                        "truncation_align_size: "
+                        f"boundary={prefix_len + trunc_len} "
+                        f"align={truncation_align_size}"
+                    )
 
                 # Chunked prefill
                 req.set_extend_input_len(trunc_len)

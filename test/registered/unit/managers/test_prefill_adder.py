@@ -442,6 +442,35 @@ class TestPrefillAdder(CustomTestCase):
         self.assertEqual(adder2.rem_chunk_tokens, 0)  # 3 - 3 = 0
         self.assertEqual(result3, AddReqResult.OTHER)
 
+    def test_atomic_range_moves_seam_to_block_start(self):
+        req = SimpleNamespace(prefill_atomic_ranges=[[100, 300]])
+        self.assertEqual(
+            PrefillAdder._align_chunk_to_atomic_ranges(req, 0, 200, 256), 100
+        )
+
+    def test_atomic_range_includes_whole_block_from_its_start(self):
+        req = SimpleNamespace(prefill_atomic_ranges=[[100, 300]])
+        self.assertEqual(
+            PrefillAdder._align_chunk_to_atomic_ranges(req, 100, 128, 256), 200
+        )
+
+    def test_atomic_range_rejects_already_split_prefix(self):
+        req = SimpleNamespace(prefill_atomic_ranges=[[100, 300]])
+        self.assertEqual(
+            PrefillAdder._align_chunk_to_atomic_ranges(req, 200, 100, 256), 0
+        )
+
+    def test_atomic_range_rejects_overlapping_metadata(self):
+        req = SimpleNamespace(prefill_atomic_ranges=[[100, 300], [200, 400]])
+        with self.assertRaisesRegex(ValueError, "overlapping or unsorted"):
+            PrefillAdder._align_chunk_to_atomic_ranges(req, 0, 64, 256)
+
+    def test_atomic_range_rejects_block_larger_than_available_budget(self):
+        req = SimpleNamespace(prefill_atomic_ranges=[[100, 400]])
+        self.assertEqual(
+            PrefillAdder._align_chunk_to_atomic_ranges(req, 100, 128, 256), 0
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

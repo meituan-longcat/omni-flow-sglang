@@ -971,7 +971,7 @@ class Req(ReqDllmMixin):
 
     def get_group_specs(self):
         if not self.input_extra_infos:
-            return None, None, None
+            return None, None
         group_name = self.input_extra_infos.get("group_name", None)
         if group_name is not None and self.input_extra_infos.get("group_size") is None:
             group_size = 1

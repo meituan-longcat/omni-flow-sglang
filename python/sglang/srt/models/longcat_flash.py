@@ -337,7 +337,7 @@ class LongcatFlashDecoderLayer(nn.Module):
                     q_lora_rank=config.q_lora_rank,
                     kv_lora_rank=config.kv_lora_rank,
                     rope_theta=config.rope_theta,
-                    rope_scaling=None,
+                    rope_scaling=getattr(config, "rope_scaling", None),
                     max_position_embeddings=config.max_position_embeddings,
                     quant_config=(
                         None
@@ -517,6 +517,8 @@ class LongcatFlashModel(nn.Module):
                 over_embedding_k=config.ngram_embedding_k,
                 over_embedding_n=config.ngram_embedding_n,
                 num_embeddings_text=config.vocab_size_text,
+                # lion ckpt 提供 embP → oe_m_padding_size；老 ckpt getattr 兜底 None
+                oe_m_padding_size=getattr(config, "oe_m_padding_size", None),
             )
         else:
             self.use_ngram_embedding = False
@@ -898,6 +900,10 @@ class LongcatFlashForCausalLM(nn.Module):
                     if ".embed_tokens." in name:
                         name = "model.embed_tokens.word_embeder.weight"
                     if ".ngram_embeddings" in name:
+                        self.model.embed_tokens.load_weight(None, name, loaded_weight)
+                        continue
+                    # lion ckpt 命名：model.oe_embed_tokens{i} / model.oe_embed_proj{i}
+                    if ".oe_embed_tokens" in name or ".oe_embed_proj" in name:
                         self.model.embed_tokens.load_weight(None, name, loaded_weight)
                         continue
                 weight_names.append(name)

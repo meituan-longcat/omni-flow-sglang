@@ -18,6 +18,7 @@ class NgramEmbedding(torch.nn.Module):
         over_embedding_k: int,
         over_embedding_n: int,
         num_embeddings_text: int,
+        oe_m_padding_size: int = None,
     ):
         super().__init__()
         assert (
@@ -28,6 +29,10 @@ class NgramEmbedding(torch.nn.Module):
         self.over_embedding_m = over_embedding_m
         self.over_embedding_k = over_embedding_k
         self.over_embedding_n = over_embedding_n
+        # oe_m_padding_size: None → 保持旧行为 (padded_m = m)；非 None 时
+        # 每段 vocab_size 会被 pad 到该值的倍数（fluentllm 训练侧公式，
+        # lion ckpt 的 embP=16 就是这个）。
+        self.oe_m_padding_size = oe_m_padding_size
         if num_embeddings_text is None:
             num_embeddings_text = num_embeddings
         self.word_embeder = VocabParallelEmbedding(
@@ -43,9 +48,12 @@ class NgramEmbedding(torch.nn.Module):
             device="cuda",
         )
         for i in range(over_embedding_k * (over_embedding_n - 1)):
+            m = int(over_embedding_m + i * 2 + 1)
+            if oe_m_padding_size is not None:
+                # pad 到 oe_m_padding_size 的倍数（与 fluentllm 训练侧一致）
+                m = m + oe_m_padding_size - m % oe_m_padding_size
             self.exclusive_oe_embedder_size_sums[i + 1] = (
-                self.exclusive_oe_embedder_size_sums[i]
-                + int(over_embedding_m + i * 2 + 1)
+                self.exclusive_oe_embedder_size_sums[i] + m
             )
         self.oe_embeder = VocabParallelEmbedding(
             num_embeddings=self.exclusive_oe_embedder_size_sums[-1],
@@ -102,25 +110,13 @@ class NgramEmbedding(torch.nn.Module):
                     ".weight", ""
                 )
             )
-            oe_weight_start = self.exclusive_oe_embedder_size_sums[index]
-            oe_weight_end = self.exclusive_oe_embedder_size_sums[index + 1]
-            assert (
-                oe_weight_end - oe_weight_start == loaded_weight.shape[0]
-            ), f"{oe_weight_end - oe_weight_start=} {loaded_weight.shape[0]=}"
-            tp_start = self.oe_embeder.shard_indices.org_vocab_start_index
-            tp_end = self.oe_embeder.shard_indices.org_vocab_end_index
-            to_load_start = max(oe_weight_start, tp_start)
-            to_load_end = min(oe_weight_end, tp_end)
-            if to_load_start < to_load_end:
-                src_start = to_load_start - oe_weight_start
-                src_end = to_load_end - oe_weight_start
-                dest_start = to_load_start - tp_start
-                dest_end = to_load_end - tp_start
-                self.oe_embeder.weight.data[dest_start:dest_end] = loaded_weight[
-                    src_start:src_end
-                ]
-            else:
-                return
+            self._load_oe_embedder_shard(index, loaded_weight)
+        elif ".oe_embed_tokens" in weight_name:
+            # lion ckpt 命名：model.oe_embed_tokens{i}.weight
+            index = int(
+                weight_name.replace("model.oe_embed_tokens", "").replace(".weight", "")
+            )
+            self._load_oe_embedder_shard(index, loaded_weight)
         elif "model.ngram_embeddings.post_projs." in weight_name:
             index = int(
                 weight_name.replace("model.ngram_embeddings.post_projs.", "").replace(
@@ -128,8 +124,36 @@ class NgramEmbedding(torch.nn.Module):
                 )
             )
             self.oe_projection[index].copy_(loaded_weight.data.t())
+        elif ".oe_embed_proj" in weight_name:
+            # lion ckpt 命名：model.oe_embed_proj{i}.weight（shape [D, oe_hidden]，
+            # 需要 transpose 到 [oe_hidden, D] 才能落到 self.oe_projection[i]）
+            index = int(
+                weight_name.replace("model.oe_embed_proj", "").replace(".weight", "")
+            )
+            self.oe_projection[index].copy_(loaded_weight.data.t())
         else:
             assert False, f"Unknown ngram embedding weight name: {weight_name}"
+
+    def _load_oe_embedder_shard(self, index: int, loaded_weight: torch.Tensor):
+        """把第 index 段 oe_embedder 权重塞进拼接后的 self.oe_embeder，做 TP 切片。"""
+        oe_weight_start = self.exclusive_oe_embedder_size_sums[index]
+        oe_weight_end = self.exclusive_oe_embedder_size_sums[index + 1]
+        assert (
+            oe_weight_end - oe_weight_start == loaded_weight.shape[0]
+        ), f"{oe_weight_end - oe_weight_start=} {loaded_weight.shape[0]=} index={index}"
+        tp_start = self.oe_embeder.shard_indices.org_vocab_start_index
+        tp_end = self.oe_embeder.shard_indices.org_vocab_end_index
+        to_load_start = max(oe_weight_start, tp_start)
+        to_load_end = min(oe_weight_end, tp_end)
+        if to_load_start >= to_load_end:
+            return
+        src_start = to_load_start - oe_weight_start
+        src_end = to_load_end - oe_weight_start
+        dest_start = to_load_start - tp_start
+        dest_end = to_load_end - tp_start
+        self.oe_embeder.weight.data[dest_start:dest_end] = loaded_weight[
+            src_start:src_end
+        ]
 
     def forward(self, input_ids: torch.Tensor, forward_batch: ForwardBatch):
         if (

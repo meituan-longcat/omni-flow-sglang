@@ -2648,17 +2648,21 @@ class ModelRunner(ModelRunnerKVCacheMixin):
         if self.server_args.enable_request_cache:
             RequestCache.get_instance().cuda_graph_capture_one_batch(forward_batch, extend_lens)
 
-    def read_from_request_cache_wrapper(self, forward_batch, new_output_dict:bool=False):
+    def read_from_request_cache_wrapper(self, forward_batch):
         if self.server_args.enable_request_cache:
-            RequestCache.get_instance().read_from_request_cache_wrapper(forward_batch, new_output_dict)
+            RequestCache.get_instance().read_from_request_cache_wrapper(forward_batch)
             
     def finish_request_cache_forward(self, forward_batch):
         if self.server_args.enable_request_cache:
             RequestCache.get_instance().finish_forward(forward_batch)
 
-    def read_from_request_cache(self, forward_batch, bs, prefix_lens, extend_lens, reqs, new_output_dict:bool=False):
+    def read_from_request_cache(
+        self, forward_batch, bs, prefix_lens, extend_lens, reqs
+    ):
         if self.server_args.enable_request_cache:
-                RequestCache.get_instance().read_from_request_cache(forward_batch, bs, prefix_lens, extend_lens, reqs,new_output_dict)
+            RequestCache.get_instance().read_from_request_cache(
+                forward_batch, bs, prefix_lens, extend_lens, reqs
+            )
 
     def write_to_request_cache(self, bs, prefix_lens, extend_lens, reqs, ids, output_tensor_dict):
         if self.server_args.enable_request_cache:
@@ -2666,9 +2670,29 @@ class ModelRunner(ModelRunnerKVCacheMixin):
         else:
             return ids, output_tensor_dict
 
-    def read_from_request_cache_overlap(self, model_worker_batch):
-        if self.server_args.enable_request_cache and not model_worker_batch.forward_mode.is_decode():
-            RequestCache.get_instance().read_from_request_cache_overlap(model_worker_batch)
+    def init_request_cache_overlap(self, native_future_map):
+        if self.server_args.enable_request_cache:
+            return RequestCache.get_instance().init_request_cache_overlap(
+                native_future_map
+            )
+
+    def prepare_request_cache_inputs(self, model_worker_batch):
+        if self.server_args.enable_request_cache:
+            return RequestCache.get_instance().prepare_request_cache_inputs(
+                model_worker_batch
+            )
+
+    def resolve_request_cache_futures(self, model_worker_batch):
+        if self.server_args.enable_request_cache:
+            return RequestCache.get_instance().resolve_request_cache_futures(
+                model_worker_batch
+            )
+
+    def store_request_cache_futures(self, future_indices, batch_result):
+        if self.server_args.enable_request_cache:
+            return RequestCache.get_instance().store_request_cache_futures(
+                future_indices, batch_result
+            )
 
     def write_to_request_cache_overlap(self, forward_batch, ids, output_tensor_dict):
         if self.server_args.enable_request_cache:
@@ -2683,30 +2707,19 @@ class ModelRunner(ModelRunnerKVCacheMixin):
     def init_new_for_preprocess(self, model_worker_batch):
         return RequestCache.get_instance().init_new_for_preprocess(model_worker_batch)
 
-    def cuda_graph_replay(self, forward_batch, bs, raw_bs, prefix_lens, extend_lens, reqs):
+    def cuda_graph_replay(
+        self, forward_batch, bs, raw_bs, prefix_lens, extend_lens, reqs
+    ):
         if self.server_args.enable_request_cache:
-            if self.enable_overlap:
-                ret_tensor_dict = {}
-                request_cache_input = forward_batch.request_cache_input
-                input_buffer_tensor_map = RequestCache.get_instance().input_buffer_tensor_map
-                for key, value in input_buffer_tensor_map.items():
-                    src = request_cache_input.get(key)
-                    if src is None:
-                        continue
-                    value[:raw_bs].copy_(src, non_blocking=True)
-                    part_value = value[:bs]
-                    ret_tensor_dict[key] = part_value
-                setattr(forward_batch, f"request_cache_input", ret_tensor_dict)
-            else:    
-                RequestCache.get_instance().cuda_graph_replay(forward_batch, bs, prefix_lens, extend_lens, reqs)
-
-    def resolve_future_input_cache(self, model_worker_batch):
-        if self.server_args.enable_request_cache and model_worker_batch.forward_mode.is_decode():
-            RequestCache.get_instance().resolve_future_input_cache(model_worker_batch)
-
-    def save_output_cache(self, reqs, output_tensor_dict):
-        if self.server_args.enable_request_cache:
-            return RequestCache.get_instance().save_output_cache(reqs, output_tensor_dict)
+            return RequestCache.get_instance().cuda_graph_replay(
+                forward_batch,
+                bs,
+                raw_bs,
+                prefix_lens,
+                extend_lens,
+                reqs,
+                enable_overlap=self.enable_overlap,
+            )
     
     def forward_decode(
         self,

@@ -967,7 +967,6 @@ class Req(ReqDllmMixin):
 
         self.state_info_dict = {}
         self.tmp_info_dict = {}
-        self.output_cache_dict = {}
 
     def get_group_specs(self):
         if not self.input_extra_infos:
@@ -2653,6 +2652,10 @@ class ModelWorkerBatch:
 
     # The input Embeds
     input_embeds: Optional[torch.Tensor] = None
+
+    # OmniFlow request-cache inputs owned by this worker batch. Keeping this
+    # explicit makes their lifetime follow the native overlap batch lifetime.
+    request_cache_input: Optional[Dict[str, Any]] = None
 
     # token table for ngram embedding
     ne_token_table: Optional[torch.Tensor] = None

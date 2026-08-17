@@ -81,6 +81,27 @@ _is_hip = is_hip()
 _is_fp8_fnuz = is_fp8_fnuz()
 
 
+def _get_initialized_omni_kv_request_cache():
+    """Return the initialized Omni KV cache manager, if it is enabled.
+
+    Importing the optional RequestCache adapter does not imply that its
+    process-local singleton has been created.  Models using only SGLang's
+    native KV pool (for example split Whisper) intentionally skip that
+    initialization, so memory-pool allocation must not create/access it.
+    """
+    if RequestCache is None:
+        return None
+
+    has_instance = getattr(RequestCache, "has_instance", None)
+    if not callable(has_instance) or not has_instance():
+        return None
+
+    request_cache = RequestCache.get_instance()
+    if not getattr(request_cache, "enable_omni_kv_cache", False):
+        return None
+    return request_cache
+
+
 def get_tensor_size_bytes(t: Union[torch.Tensor, List[torch.Tensor]]):
     if isinstance(t, list):
         return sum(get_tensor_size_bytes(x) for x in t)
@@ -208,9 +229,9 @@ def _alloc_kv_cache(sub_names, layer_ids, page_count, page_size, head_ids, dtype
     if isinstance(layer_ids, int):
         layer_ids = [layer_ids]
 
-    from sglang.srt.mem_cache.request_cache import RequestCache
-    if RequestCache and getattr(RequestCache.get_instance(), "enable_omni_kv_cache", False):
-        tensor, _actual_page_count = RequestCache.get_instance().alloc_global_params("kv_cache",
+    request_cache = _get_initialized_omni_kv_request_cache()
+    if request_cache is not None:
+        tensor, _actual_page_count = request_cache.alloc_global_params("kv_cache",
             sub_names,
             layer_ids,
             page_count,
@@ -238,9 +259,9 @@ def _alloc_kv_cache(sub_names, layer_ids, page_count, page_size, head_ids, dtype
     return tensor
 
 def _free_kv_cache(tensor_list):
-    from sglang.srt.mem_cache.request_cache import RequestCache
-    if RequestCache and getattr(RequestCache.get_instance(), "enable_omni_kv_cache", False):
-        RequestCache.get_instance().free_global_params("kv_cache", tensor_list)
+    request_cache = _get_initialized_omni_kv_request_cache()
+    if request_cache is not None:
+        request_cache.free_global_params("kv_cache", tensor_list)
     else:
         del tensor_list
 

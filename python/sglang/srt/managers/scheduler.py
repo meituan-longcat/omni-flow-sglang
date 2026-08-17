@@ -1158,6 +1158,7 @@ class Scheduler(
             self.device,
             self.spec_algorithm,
         )
+        self.tp_worker.model_runner.init_request_cache_overlap(self.future_map)
         self.batch_record_buf = [None] * 2
         self.batch_record_ct = 0
 
@@ -2704,6 +2705,15 @@ class Scheduler(
         self.batch_record_ct = (self.batch_record_ct + 1) % 2
         self.batch_record_buf[self.batch_record_ct] = model_worker_batch
 
+    def store_batch_result_in_overlap(
+        self, future_indices, batch_result: GenerationBatchResult
+    ) -> None:
+        """Publish all forward-to-forward futures before starting CPU relay."""
+        self.future_map.store_to_map(future_indices, batch_result)
+        self.tp_worker.model_runner.store_request_cache_futures(
+            future_indices, batch_result
+        )
+
     def run_batch(
         self,
         batch: ScheduleBatch,
@@ -2747,11 +2757,18 @@ class Scheduler(
 
                 bs = len(model_worker_batch.seq_lens)
                 future_indices = self.future_map.alloc_future_indices(bs)
-                self.tp_worker.model_runner.read_from_request_cache_overlap(model_worker_batch)
+                self.tp_worker.model_runner.prepare_request_cache_inputs(
+                    model_worker_batch
+                )
                 with self.forward_stream_ctx, self.record_bubble_metrics(batch):
                     self.forward_stream.wait_stream(self.schedule_stream)
+                    # Capture and resolve typed feedback while input_ids still
+                    # contain native negative future indices. Native token
+                    # resolution mutates input_ids in place.
+                    self.tp_worker.model_runner.resolve_request_cache_futures(
+                        model_worker_batch
+                    )
                     self.future_map.resolve_future(model_worker_batch)
-                    self.tp_worker.model_runner.resolve_future_input_cache(model_worker_batch)
                     with self.record_forward_metrics(batch):
                         batch_result = self.model_worker.forward_batch_generation(
                             model_worker_batch
@@ -2760,7 +2777,9 @@ class Scheduler(
                     # FIXME(lsyin): maybe move this to forward_batch_generation
                     batch_result.copy_done = self.device_module.Event()
                     if batch_result.delay_sample_func is None:
-                        self.future_map.store_to_map(future_indices, batch_result)
+                        self.store_batch_result_in_overlap(
+                            future_indices, batch_result
+                        )
                         batch_result.copy_to_cpu(return_logprob=batch.return_logprob)
                     else:
                         batch_result.future_indices = future_indices
@@ -2804,10 +2823,6 @@ class Scheduler(
             #       we shall still keep the original outputs, e.g. next_token_ids
             #       in the GenerationBatchOutput for processing after copy_done.
             batch.output_ids = future_indices_or_next_token_ids
-            # overlap decode 下一 iter 的 resolve_future_input_cache 从
-            # req.output_cache_dict 读上一步 embs，必须在这里同步 save。
-            if self.enable_overlap and batch_result.output_tensor_dict is not None:
-                self.tp_worker.model_runner.save_output_cache(batch.reqs, batch_result.output_tensor_dict)
             # These 2 values are needed for processing the output, but the values can be
             # modified by overlap schedule. So we have to copy them here so that
             # we can use the correct values in output processing.
@@ -2870,7 +2885,9 @@ class Scheduler(
             self.forward_stream.wait_stream(self.schedule_stream)
             _batch_result = batch_result.delay_sample_func()
             assert _batch_result is batch_result
-            self.future_map.store_to_map(batch_result.future_indices, batch_result)
+            self.store_batch_result_in_overlap(
+                batch_result.future_indices, batch_result
+            )
             batch_result.copy_to_cpu(return_logprob=self.cur_batch.return_logprob)
 
         # Release the closure and large GPU tensors that are no longer needed.

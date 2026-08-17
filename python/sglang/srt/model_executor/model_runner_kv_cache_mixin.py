@@ -70,6 +70,7 @@ MAMBA_CACHE_V2_ADDITIONAL_RATIO_NO_OVERLAP = 1
 
 logger = logging.getLogger(__name__)
 
+
 _is_npu = is_npu()
 _is_hip = is_hip()
 
@@ -200,7 +201,14 @@ class ModelRunnerKVCacheMixin:
             try:
                 import os as _os
                 page_size = max(int(getattr(self, "page_size", 1) or 1), 1)
-                local_page_count = max(local_token_capacity // page_size, 0)
+                sync_token_capacity = min(
+                    local_token_capacity,
+                    int(
+                        getattr(self.server_args, "max_total_tokens", None)
+                        or local_token_capacity
+                    ),
+                )
+                local_page_count = max(sync_token_capacity // page_size, 0)
                 if local_page_count > 0:
                     expected = 1
                     auto = _os.environ.get("OMNI_FLOW_KV_SYNC_EXPECTED_AUTO", "").strip()
@@ -238,13 +246,17 @@ class ModelRunnerKVCacheMixin:
                         expected_member_count=expected,
                         member_id=member_id,
                     )
-                    if final_pc is not None and final_pc != local_page_count:
-                        logger.info(
-                            f"profile_max_num_token: page_count synced "
-                            f"local={local_page_count} -> shared={final_pc} "
-                            f"expected_members={expected}; adjusting token capacity"
-                        )
-                        local_token_capacity = final_pc * page_size
+                    if final_pc is not None:
+                        final_token_capacity = final_pc * page_size
+                        if final_token_capacity != local_token_capacity:
+                            logger.info(
+                                f"profile_max_num_token: page_count synced "
+                                f"profiled_tokens={local_token_capacity} "
+                                f"proposed_pages={local_page_count} "
+                                f"shared_pages={final_pc} "
+                                f"expected_members={expected}; adjusting token capacity"
+                            )
+                        local_token_capacity = final_token_capacity
             except Exception as _e:
                 logger.warning(
                     f"profile_max_num_token: sync_global_params_page_count failed "

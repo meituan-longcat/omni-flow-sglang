@@ -187,19 +187,12 @@ class ModelRunnerKVCacheMixin:
 
         local_token_capacity = int(rest_memory * (1 << 30)) // cell_size
 
-        # 跨 role 共享 KV pool 的 page_count 协商：在本进程算出 local_token_capacity
-        # 之后，立即把它换算成 page_count 上报到 MM 端的 SlotsManager slot；
-        # 全员到齐后所有成员看到 min(proposed_i) 作为 final page_count，
-        # alloc_global_params 阶段一定不会出现 page_count mismatch。
-        #
-        # expected_member_count 推断顺序：
-        #   1) OMNI_FLOW_KV_SYNC_EXPECTED_AUTO（启动层按共享 MM 自动推算并注入，
-        #      见 deploy/launch/kv_barrier_planner.plan_kv_sync_expected）
-        #   2) 复用 OMNI_FLOW_KV_BARRIERS 的 expected（同 device barrier 的成员数）
-        #   3) 缺省 1（单成员，不阻塞，等价旧行为）
+        # Negotiate one shared page count after model loading and before KV
+        # pool allocation. Deployment membership and barrier policy belong to
+        # the injected RequestCache capability; the model runner contributes
+        # only its locally safe proposal and consumes the finalized minimum.
         if RequestCache is not None and self.server_args.enable_omni_kv_cache:
             try:
-                import os as _os
                 page_size = max(int(getattr(self, "page_size", 1) or 1), 1)
                 sync_token_capacity = min(
                     local_token_capacity,
@@ -209,59 +202,47 @@ class ModelRunnerKVCacheMixin:
                     ),
                 )
                 local_page_count = max(sync_token_capacity // page_size, 0)
-                if local_page_count > 0:
-                    expected = 1
-                    auto = _os.environ.get("OMNI_FLOW_KV_SYNC_EXPECTED_AUTO", "").strip()
-                    if auto:
-                        try:
-                            expected = max(int(auto), 1)
-                        except ValueError:
-                            expected = 1
-                    else:
-                        barriers_env = _os.environ.get("OMNI_FLOW_KV_BARRIERS", "")
-                        if barriers_env:
-                            for piece in barriers_env.split(";"):
-                                piece = piece.strip()
-                                if not piece:
-                                    continue
-                                try:
-                                    _name, exp_str = piece.rsplit(":", 1)
-                                    expected = max(expected, int(exp_str))
-                                except ValueError:
-                                    pass
-                    role = _os.environ.get("__OMNI_FLOW_ROLE__", "unknown_role")
-                    inst = _os.environ.get(
-                        "__OMNI_FLOW_INSTANCE_ID__",
-                        _os.environ.get("__OMNI_FLOW_REPLICA__", "unknown"),
+                if local_page_count <= 0:
+                    raise RuntimeError(
+                        "post-load free memory cannot fit one shared KV page"
                     )
-                    dev_str = (
-                        f"cuda:{self.gpu_id}" if self.device == "cuda" else self.device
-                    )
-                    member_id = f"{role}:{inst}:{dev_str}:tp{getattr(self, 'tp_rank', 0)}"
-                    final_pc = RequestCache.get_instance().sync_global_params_page_count(
-                        name="kv_cache",
-                        page_size=page_size,
-                        device=dev_str,
-                        proposed_page_count=local_page_count,
-                        expected_member_count=expected,
-                        member_id=member_id,
-                    )
-                    if final_pc is not None:
-                        final_token_capacity = final_pc * page_size
-                        if final_token_capacity != local_token_capacity:
-                            logger.info(
-                                f"profile_max_num_token: page_count synced "
-                                f"profiled_tokens={local_token_capacity} "
-                                f"proposed_pages={local_page_count} "
-                                f"shared_pages={final_pc} "
-                                f"expected_members={expected}; adjusting token capacity"
-                            )
-                        local_token_capacity = final_token_capacity
-            except Exception as _e:
-                logger.warning(
-                    f"profile_max_num_token: sync_global_params_page_count failed "
-                    f"(falling back to local-only token capacity): {_e}"
+                request_cache = RequestCache.get_instance()
+                dev_str = (
+                    f"cuda:{self.gpu_id}" if self.device == "cuda" else self.device
                 )
+                final_pc = request_cache.negotiate_global_params_page_count(
+                    name="kv_cache",
+                    page_size=page_size,
+                    device=dev_str,
+                    proposed_page_count=local_page_count,
+                    participant_id=f"tp{getattr(self, 'tp_rank', 0)}",
+                )
+                if (
+                    not isinstance(final_pc, int)
+                    or isinstance(final_pc, bool)
+                    or final_pc <= 0
+                ):
+                    raise RuntimeError(
+                        "MemoryManager did not finalize a positive shared KV page count"
+                    )
+                if final_pc > local_page_count:
+                    raise RuntimeError(
+                        "shared KV page count exceeds this rank's safe proposal"
+                    )
+                final_token_capacity = final_pc * page_size
+                if final_token_capacity != local_token_capacity:
+                    logger.info(
+                        f"profile_max_num_token: page_count synced "
+                        f"profiled_tokens={local_token_capacity} "
+                        f"proposed_pages={local_page_count} "
+                        f"shared_pages={final_pc}; adjusting token capacity"
+                    )
+                local_token_capacity = final_token_capacity
+            except Exception as _e:
+                raise RuntimeError(
+                    "shared KV page-count negotiation failed after the "
+                    "co-location weight-load barrier"
+                ) from _e
 
         return local_token_capacity
 

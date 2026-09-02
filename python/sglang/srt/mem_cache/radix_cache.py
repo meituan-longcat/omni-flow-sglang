@@ -954,7 +954,7 @@ class OmniFlowRadixCache(BasePrefixCache):
         req = params.req
         key = params.key
 
-        if req is None or self.disable or len(key) == 0:
+        if req is None or len(key) == 0:
             return MatchResult(
                 device_indices=torch.empty((0,), dtype=torch.int64, device=self.device),
                 last_device_node=None,

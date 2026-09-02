@@ -28,6 +28,7 @@ import random
 import time
 import unittest
 import unittest.mock
+from types import SimpleNamespace
 
 import torch
 
@@ -38,10 +39,44 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     InsertParams,
     MatchPrefixParams,
 )
-from sglang.srt.mem_cache.radix_cache import RadixCache, RadixKey, TreeNode
+from sglang.srt.mem_cache.radix_cache import (
+    OmniFlowRadixCache,
+    RadixCache,
+    RadixKey,
+    TreeNode,
+)
 
 # Test constants
 DEFAULT_PAGE_SIZE = 4
+
+
+class TestOmniFlowRadixCache(unittest.TestCase):
+    def test_explicit_external_prefix_survives_disabled_internal_radix(self):
+        """The generic flag must not discard a validated external KV plan."""
+
+        cache = object.__new__(OmniFlowRadixCache)
+        cache.disable = True
+        cache.device = torch.device("cpu")
+        cache.page_size = DEFAULT_PAGE_SIZE
+        cache.token_to_kv_pool_allocator = SimpleNamespace(dummy_page_offset=0)
+        req = SimpleNamespace(
+            input_extra_infos={
+                "omni_flow": {
+                    "slots": [10, 20],
+                    "prefix_len": 6,
+                }
+            }
+        )
+
+        result = cache.match_prefix(
+            MatchPrefixParams(key=RadixKey(list(range(8))), req=req)
+        )
+
+        torch.testing.assert_close(
+            result.device_indices,
+            torch.tensor([40, 41, 42, 43, 80, 81], dtype=torch.int64),
+        )
+        self.assertEqual(result.cache_protected_len, 6)
 
 
 class TestRadixKey(unittest.TestCase):

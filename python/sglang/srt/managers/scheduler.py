@@ -75,6 +75,7 @@ from sglang.srt.layers.dp_attention import (
     get_attention_cp_group,
     get_attention_tp_group,
 )
+from sglang.srt.layers.ngram_ignore import parse_ignore_token_ids
 from sglang.srt.layers.moe import initialize_moe_config
 from sglang.srt.layers.quantization.fp4_utils import initialize_fp4_gemm_config
 from sglang.srt.layers.quantization.fp8_utils import initialize_fp8_gemm_config
@@ -436,23 +437,24 @@ class Scheduler(
         # Init the grammar backend for constrained generation
         self.grammar_manager = GrammarManager(self)
 
-        # ── Optional external short-cut hooks ─────────────────────────────
+        # ── Optional scheduler endpoint registration ─────────────────────
         # The same ``REQUEST_CACHE_MODULE_PATH`` env that selects the
         # RequestCache subclass (see sglang.srt.mem_cache.request_cache)
         # also controls which Scheduler hooks get registered: if the
-        # resolved subclass exposes ``register_diffusion_hooks(scheduler)``
-        # we call it. Used by the diffusion-role LLM-backbone path to
-        # attach ``forward_for_diffusion`` / ``diffusion_backbone_ping``
-        # without modifying Scheduler source code.
+        # resolved subclass exposes
+        # ``register_scheduler_endpoints(scheduler)`` we call it. SRT owns no
+        # policy for those endpoints; the injected adapter is responsible for
+        # registering transport-only RPC methods.
         if RequestCache and (
             server_args.enable_request_cache or server_args.enable_omni_kv_cache
         ):
-            request_cache = RequestCache.get_instance()
-            if hasattr(request_cache, "register_diffusion_hooks"):
-                getattr(RequestCache, "register_diffusion_hooks")(self)
+            RequestCache.get_instance()
+            registrar = getattr(RequestCache, "register_scheduler_endpoints", None)
+            if callable(registrar):
+                registrar(self)
                 logger.info(
-                    f"[diffusion_backbone] {RequestCache.__module__}."
-                    f"{RequestCache.__name__}.register_diffusion_hooks "
+                    f"[scheduler_endpoint] {RequestCache.__module__}."
+                    f"{RequestCache.__name__}.register_scheduler_endpoints "
                     f"installed on Scheduler tp_rank={self.tp_rank}"
                 )
 
@@ -1169,6 +1171,11 @@ class Scheduler(
             hf_config = self.tp_worker.model_config.hf_config
             self.ngram_embedding_n = hf_config.ngram_embedding_n
             self.ngram_embedding_k = hf_config.ngram_embedding_k
+            self.ngram_ignore_tokens = torch.tensor(
+                parse_ignore_token_ids(getattr(hf_config, "ignored_token_ids", None)),
+                dtype=self.token_table.dtype,
+                device=self.token_table.device,
+            )
 
     def _maybe_prepare_ngram_embedding(
         self, batch: Optional[ScheduleBatch]
@@ -1209,7 +1216,7 @@ class Scheduler(
                 req_lens=torch.tensor(
                     request_lengths, dtype=torch.int32, device=device
                 ),
-                ignore_tokens=None,
+                ignore_tokens=self.ngram_ignore_tokens,
             )
         return batch
 
@@ -1755,8 +1762,14 @@ class Scheduler(
         self,
         recv_req: EmbeddingLookupReqInput,
     ):
-        output_dict = self.tp_worker.model_runner.embedding_lookup(recv_req.rid, recv_req.input_ids_list, recv_req.aux_info)
-        # if self.attn_tp_rank == 0:
+        # Model RPCs share the forward stream so TP collectives have one
+        # deterministic order on every rank, including with overlap scheduling.
+        with self.forward_stream_ctx:
+            output_dict = self.tp_worker.model_runner.embedding_lookup(
+                recv_req.rid,
+                recv_req.input_ids_list,
+                recv_req.aux_info,
+            )
         res = EmbeddingLookupReqOutput(rid=recv_req.rid, output_dict=output_dict)
         self.send_to_tokenizer.send_output(res, recv_req)
 
@@ -2301,6 +2314,8 @@ class Scheduler(
             # Run prefill first if possible
             ret = new_batch
             ret.filter_batch()
+            if ret.is_empty():
+                ret = None
         else:
             # Run decode (skip for prefill-only batches)
             if (
@@ -2330,6 +2345,37 @@ class Scheduler(
         return res
 
     def _group_first_iterator(self, l):
+        for req_group in self._group_first_batches(l):
+            yield from req_group
+
+    def _abort_waiting_group(self, req_group, message, status_code):
+        """Fail an exact queued group and release queue-owned resources."""
+
+        req_set = set(req_group)
+        self.waiting_queue = [
+            req for req in self.waiting_queue if req not in req_set
+        ]
+        for req in req_group:
+            if self.enable_hicache_storage:
+                self.tree_cache.release_aborted_request(req.rid)
+            if self.disaggregation_mode == DisaggregationMode.DECODE:
+                if self.enable_hisparse:
+                    self.hisparse_coordinator.request_finished(req)
+                release_kv_cache(req, self.tree_cache)
+            elif self.disaggregation_mode == DisaggregationMode.PREFILL:
+                release_req_to_metadata_buffer(
+                    req, self.req_to_metadata_buffer_idx_allocator
+                )
+            if req.mamba_pool_idx is not None and (
+                self.disaggregation_mode != DisaggregationMode.DECODE
+            ):
+                release_kv_cache(req, self.tree_cache, is_insert=False)
+            prepare_abort(req, message, status_code=status_code)
+            self.stream_output([req], req.return_logprob)
+
+    def _group_first_batches(self, l):
+        """Yield complete request groups, followed by singleton requests."""
+
         group_sizes = collect_group_specs(l)
         group_reqs = defaultdict(list)
         non_group_reqs = []
@@ -2352,12 +2398,13 @@ class Scheduler(
             expected_size = group_sizes[g_name]
             if len(g_reqs) == expected_size:
                 logger.info(f"_group_first_iterator: Group '{g_name}' is ready, yielding {len(g_reqs)} requests")
-                yield from g_reqs
+                yield tuple(g_reqs)
             else:
                 if is_tp0:
                     logger.warning(f"_group_first_iterator: Group '{g_name}' is not ready, {g_reqs=}")
 
-        yield from non_group_reqs
+        for req in non_group_reqs:
+            yield (req,)
 
     def get_new_batch_prefill(self) -> Optional[ScheduleBatch]:
         prefill_delayer_single_pass = None
@@ -2462,68 +2509,157 @@ class Scheduler(
             prefill_max_requests=self.server_args.prefill_max_requests,
             prefill_delayer_single_pass=prefill_delayer_single_pass,
             dllm_config=self.dllm_config,
+            existing_chunked_req=self.chunked_req,
         )
 
-        if self.chunked_req is not None:
-            self.chunked_req.init_next_round_input()
-            self.chunked_req = adder.add_chunked_req(self.chunked_req)
+        if adder.chunked_req is not None:
+            adder.chunked_req.init_next_round_input()
+            adder.add_chunked_req()
 
         if self.enable_lora:
             running_loras = {req.lora_id for req in self.running_batch.reqs}
 
-        # Get requests from the waiting queue to a new prefill batch
-        for req in self._group_first_iterator(self.waiting_queue):
-            if self.enable_lora and req.lora_id not in running_loras:
+        def release_uncommitted_mamba(reqs):
+            committed = set(adder.can_run_list)
+            for req in reqs:
+                if req in committed or req.mamba_pool_idx is None:
+                    continue
+                self.tree_cache.req_to_token_pool.mamba_pool.free(
+                    req.mamba_pool_idx.unsqueeze(-1)
+                )
+                req.mamba_pool_idx = None
+
+        # Complete groups are admission units.  Do not call add_one_req for a
+        # CFG sibling until count, LoRA, HiCache and token budgets admit the
+        # whole group; add_one_req has cache-lock and chunking side effects that
+        # cannot be undone by filtering can_run_list afterwards.
+        for req_group in self._group_first_batches(self.waiting_queue):
+            grouped = len(req_group) > 1
+
+            if self.enable_lora:
+                requested_loras = {req.lora_id for req in req_group}
                 if self.enable_lora_overlap_loading:
-                    # For overlapping loading of LoRA weights with computation, we will load each adapter one at a time,
-                    # as opposed to loading them in one batch
-                    res = self.lora_overlap_loader.try_overlap_load_lora(
-                        req.lora_id, running_loras
-                    )
-                    if not res:
+                    lora_ready = True
+                    trial_loras = set(running_loras)
+                    for lora_id in requested_loras - trial_loras:
+                        if not self.lora_overlap_loader.try_overlap_load_lora(
+                            lora_id, trial_loras
+                        ):
+                            lora_ready = False
+                            break
+                        trial_loras.add(lora_id)
+                    if not lora_ready:
                         continue
                 else:
-                    new_lora_set = {req.lora_id} | running_loras
+                    new_lora_set = requested_loras | running_loras
                     if not self.tp_worker.model_runner.lora_manager.validate_lora_batch(
                         new_lora_set
                     ):
                         continue
 
             running_bs = len(self.running_batch.reqs)
-            if len(adder.can_run_list) >= self.get_num_allocatable_reqs(running_bs):
+            required_count = len(adder.can_run_list) + len(req_group)
+            if required_count > self.get_num_allocatable_reqs(running_bs):
                 self.running_batch.batch_is_full = True
             if self.disaggregation_mode == DisaggregationMode.PREFILL:
                 # In prefill mode, prealloc queue and transfer queue can also take memory,
                 # so we need to check if the available size for the actual available size.
-                if len(adder.can_run_list) >= self.req_to_token_pool.available_size():
+                if required_count > self.req_to_token_pool.available_size():
                     self.running_batch.batch_is_full = True
 
             if self.running_batch.batch_is_full:
+                # Existing priority preemption estimates one request at a time;
+                # using it for a group can preempt resources for the first
+                # sibling and still fail the second. Keep singleton behavior,
+                # but defer grouped preemption until it has an aggregate plan.
                 if (
-                    not self.enable_priority_preemption
-                    or not adder.preempt_to_schedule(req, self.server_args)
+                    grouped
+                    or not self.enable_priority_preemption
+                    or not adder.preempt_to_schedule(req_group[0], self.server_args)
                 ):
                     break
 
             if self.enable_hicache_storage:
-                prefetch_done = self.tree_cache.check_prefetch_progress(req.rid)
-                if not prefetch_done:
-                    # skip staging requests that are ongoing prefetch
+                if not all(
+                    self.tree_cache.check_prefetch_progress(req.rid)
+                    for req in req_group
+                ):
                     continue
-                # Pop the number of tokens loaded from storage (L3 hits)
-                req.storage_hit_length = self.tree_cache.pop_prefetch_loaded_tokens(
-                    req.rid
+                for req in req_group:
+                    # Pop the number of tokens loaded from storage (L3 hits)
+                    req.storage_hit_length = (
+                        self.tree_cache.pop_prefetch_loaded_tokens(req.rid)
+                    )
+
+            for req in req_group:
+                req.init_next_round_input(self.tree_cache)
+
+            if grouped:
+                # Grouped requests cannot use SGLang's single chunk-owner
+                # representation. If the scheduler is otherwise idle, a
+                # group larger than this atomic capacity can never become
+                # admissible and would block all later requests.
+                group_input_tokens = sum(
+                    adder.ceil_paged_tokens(max(int(req.extend_input_len), 0))
+                    for req in req_group
+                )
+                exceeds_atomic_prefill = (
+                    group_input_tokens >= self.max_prefill_tokens
+                    or (
+                        chunked_prefill_size is not None
+                        and group_input_tokens > chunked_prefill_size
+                    )
+                )
+                permanently_oversized = (
+                    not adder.can_run_list
+                    and self.running_batch.is_empty()
+                    and self.chunked_req is None
+                    and exceeds_atomic_prefill
+                )
+                if permanently_oversized:
+                    message = (
+                        f"request group with {group_input_tokens} prefill tokens "
+                        "does not fit the configured atomic prefill capacity "
+                        f"(max_prefill_tokens={self.max_prefill_tokens}, "
+                        f"chunked_prefill_size={chunked_prefill_size})"
+                    )
+                    logger.warning(
+                        "Rejecting unschedulable request group: %s", message
+                    )
+                    self._abort_waiting_group(
+                        req_group, message, HTTPStatus.BAD_REQUEST
+                    )
+                    continue
+
+                with adder.group_admission(list(req_group)) as group_fits:
+                    if not group_fits:
+                        release_uncommitted_mamba(req_group)
+                        break
+                    res = AddReqResult.CONTINUE
+                    for index, req in enumerate(req_group):
+                        before = len(adder.can_run_list)
+                        res = adder.add_one_req(
+                            req, truncation_align_size=self.truncation_align_size
+                        )
+                        if (
+                            len(adder.can_run_list) != before + 1
+                            or adder.can_run_list[-1] is not req
+                            or (
+                                index + 1 < len(req_group)
+                                and res != AddReqResult.CONTINUE
+                            )
+                        ):
+                            raise RuntimeError(
+                                "group admission changed after its resource reservation"
+                            )
+            else:
+                req = req_group[0]
+                res = adder.add_one_req(
+                    req, truncation_align_size=self.truncation_align_size
                 )
 
-            req.init_next_round_input(self.tree_cache)
-            res = adder.add_one_req(
-                req,
-                has_chunked_req=(self.chunked_req is not None),
-                truncation_align_size=self.truncation_align_size,
-            )
-
             if self.enable_lora:
-                running_loras.add(req.lora_id)
+                running_loras.update(req.lora_id for req in req_group)
 
             if res != AddReqResult.CONTINUE:
                 if res == AddReqResult.NO_TOKEN:
@@ -2534,13 +2670,7 @@ class Scheduler(
                         ) > 0 or (not self.running_batch.is_empty())
                     else:
                         self.running_batch.batch_is_full = True
-                # revert matched mamba idx to avoid memory leak, if req is not added
-                added = len(adder.can_run_list) > 0 and req is adder.can_run_list[-1]
-                if not added and req.mamba_pool_idx is not None:
-                    self.tree_cache.req_to_token_pool.mamba_pool.free(
-                        req.mamba_pool_idx.unsqueeze(-1)
-                    )
-                    req.mamba_pool_idx = None
+                release_uncommitted_mamba(req_group)
                 break
 
         # Update waiting queue
@@ -2554,11 +2684,7 @@ class Scheduler(
             for req in adder.preempt_list:
                 self._add_request_to_queue(req)
 
-        if adder.new_chunked_req is not None:
-            # Update chunked prefill
-            assert self.chunked_req is None
-            self.chunked_req = adder.new_chunked_req
-
+        self.chunked_req = adder.chunked_req
         if self.chunked_req is not None:
             self.chunked_req.is_chunked += 1
 
@@ -2823,18 +2949,20 @@ class Scheduler(
             #       we shall still keep the original outputs, e.g. next_token_ids
             #       in the GenerationBatchOutput for processing after copy_done.
             batch.output_ids = future_indices_or_next_token_ids
-            # These 2 values are needed for processing the output, but the values can be
-            # modified by overlap schedule. So we have to copy them here so that
-            # we can use the correct values in output processing.
-            if batch.return_logprob:
+            # These values are needed for processing the output, but the request
+            # fields can be modified by overlap scheduling. Snapshot the extend
+            # lengths for hidden-state collection as well as logprobs.
+            if batch.return_logprob or batch.return_hidden_states:
                 batch_result.extend_input_len_per_req = [
                     req.extend_input_len for req in batch.reqs
                 ]
+            else:
+                batch_result.extend_input_len_per_req = None
+            if batch.return_logprob:
                 batch_result.extend_logprob_start_len_per_req = [
                     req.extend_logprob_start_len for req in batch.reqs
                 ]
             else:
-                batch_result.extend_input_len_per_req = None
                 batch_result.extend_logprob_start_len_per_req = None
 
             ret = batch_result
@@ -2905,6 +3033,11 @@ class Scheduler(
         batch: ScheduleBatch,
         result: Union[GenerationBatchResult, EmbeddingBatchResult],
     ):
+        # Cancellation and exceptional finish state may reach only one CFG
+        # sibling. Propagate it before normal finish checks so all siblings
+        # stream and release resources through the existing code path.
+        self.propagate_group_terminal_state(batch.reqs)
+
         if batch.forward_mode.is_decode():
             self.process_batch_result_decode(batch, result)
         elif batch.forward_mode.is_extend():
@@ -3226,7 +3359,7 @@ class Scheduler(
     def handle_rpc_request(self, recv_req: RpcReqInput):
         # Handle RPC requests
         # NOTE: 不再打印完整的 recv_req.parameters —— 对于
-        # forward_for_diffusion 等 RPC，参数里带有大量 tensor / IPC 元信息
+        # external_forward 等 RPC，参数里带有大量 tensor / IPC 元信息
         # （image_embeds、vae_latents 等），逐帧打印会在日志里产生巨量输出，
         # 严重拖慢推理速度。这里只打印方法名和参数的 key，调试时如需详细
         # 内容可临时改为 logger.debug 并打开对应日志级别。

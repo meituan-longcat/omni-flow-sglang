@@ -1,5 +1,6 @@
 import random
 import unittest
+from types import SimpleNamespace
 
 import torch
 import torch.nn.functional as F
@@ -864,6 +865,97 @@ class TestTritonAttention(CustomTestCase):
             # Check that prefix and extend are concatenated correctly
             unified_seq = unified_kv_indices[start_idx:end_idx]
             self.assertEqual(len(unified_seq), prefix_len + extend_len)
+
+    def test_compact_segment_mask_matches_dense_for_both_extend_kernels(self):
+        device = get_device()
+        torch.manual_seed(7)
+        prefix_lens = torch.tensor([2, 3], dtype=torch.int32, device=device)
+        extend_lens = torch.tensor([5, 4], dtype=torch.int32, device=device)
+        qo_indptr = torch.tensor([0, 5, 9], dtype=torch.int32, device=device)
+        kv_indptr = torch.tensor([0, 2, 5], dtype=torch.int32, device=device)
+        kv_indices = torch.arange(5, dtype=torch.int64, device=device)
+        total_extend, heads, kv_heads, dim = 9, 4, 2, 32
+        q = torch.randn(total_extend, heads, dim, device=device, dtype=torch.float16)
+        k = torch.randn(total_extend, kv_heads, dim, device=device, dtype=torch.float16)
+        v = torch.randn_like(k)
+        k_buffer = torch.randn(14, kv_heads, dim, device=device, dtype=torch.float16)
+        v_buffer = torch.randn_like(k_buffer)
+        k_buffer[5:] = k
+        v_buffer[5:] = v
+
+        block_ids = torch.tensor(
+            [11, 11, 11, -1, -1, 21, 21, -1, -1],
+            dtype=torch.int64, device=device,
+        )
+        route_mask = torch.tensor(
+            [0, 0, 0, 1, 1, 0, 0, 1, 1], dtype=torch.bool, device=device
+        )
+        noise_ids = torch.tensor(
+            [3, 3, 3, -1, -1, 4, 4, -1, -1],
+            dtype=torch.int64, device=device,
+        )
+        pad_mask = torch.tensor(
+            [1, 1, 1, 1, 0, 1, 1, 1, 1], dtype=torch.bool, device=device
+        )
+        compact = SimpleNamespace(
+            block_ids=block_ids, route_mask=route_mask,
+            noise_block_ids=noise_ids, pad_mask=pad_mask,
+        )
+
+        dense_rows, dense_lengths = [], []
+        for row in range(2):
+            left, right = int(qo_indptr[row]), int(qo_indptr[row + 1])
+            extend = right - left
+            index = torch.arange(extend, device=device)
+            block, route = block_ids[left:right], route_mask[left:right]
+            noise, valid = noise_ids[left:right], pad_mask[left:right]
+            local = (index[:, None] >= index[None, :]) | (
+                (block[:, None] == block[None, :]) & (block[:, None] >= 0)
+            ) | (route[:, None] & route[None, :])
+            local &= (noise[None, :] < 0) | (noise[:, None] == noise[None, :])
+            local &= valid[:, None] & valid[None, :]
+            dense = torch.ones(
+                extend, int(prefix_lens[row]) + extend,
+                dtype=torch.bool, device=device,
+            )
+            dense[:, int(prefix_lens[row]):] = local
+            dense_rows.append(dense.flatten())
+            dense_lengths.append(dense.numel())
+        dense_mask = torch.cat(dense_rows)
+        mask_indptr = torch.tensor(
+            [0, dense_lengths[0], sum(dense_lengths)],
+            dtype=torch.int64, device=device,
+        )
+
+        dense_out, compact_out = torch.empty_like(q), torch.empty_like(q)
+        common = dict(
+            q_extend=q, k_extend=k, v_extend=v,
+            k_buffer=k_buffer, v_buffer=v_buffer,
+            qo_indptr=qo_indptr, kv_indptr=kv_indptr, kv_indices=kv_indices,
+            is_causal=False, max_len_extend=5, k_scale=1.0, v_scale=1.0,
+        )
+        extend_attention_fwd(
+            o_extend=dense_out, custom_mask=dense_mask,
+            mask_indptr=mask_indptr, **common,
+        )
+        extend_attention_fwd(
+            o_extend=compact_out, custom_mask=None, mask_indptr=None,
+            compact_mask=compact, **common,
+        )
+        self.assertTrue(torch.allclose(dense_out, compact_out, rtol=2e-3, atol=2e-3))
+
+        extend_indices = torch.arange(5, 14, dtype=torch.int64, device=device)
+        extend_start = torch.tensor([0, 5], dtype=torch.int32, device=device)
+        unified_indptr, unified_indices, returned_prefix_lens = build_unified_kv_indices(
+            kv_indptr, kv_indices, extend_start, extend_lens, extend_indices, 2,
+        )
+        unified_out = torch.empty_like(q)
+        extend_attention_fwd_unified(
+            q, unified_out, k_buffer, v_buffer, 1.0, 1.0,
+            qo_indptr, unified_indptr, unified_indices, returned_prefix_lens,
+            max_len_extend=5, is_causal=False, compact_mask=compact,
+        )
+        self.assertTrue(torch.allclose(dense_out, unified_out, rtol=2e-3, atol=2e-3))
 
 
 if __name__ == "__main__":

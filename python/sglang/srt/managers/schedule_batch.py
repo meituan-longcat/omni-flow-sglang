@@ -2090,9 +2090,27 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             first_iter = False
             idx = sorted_indices.pop()
             req = self.reqs[idx]
-            retracted_reqs.append(req)
-            # release memory and don't insert into the tree because we need the space instantly
-            self.release_req(idx, len(sorted_indices), server_args)
+            group_name, _ = req.get_group_specs()
+            retract_indices = [idx]
+            if group_name is not None:
+                sibling_indices = [
+                    candidate
+                    for candidate in sorted_indices
+                    if self.reqs[candidate].get_group_specs()[0] == group_name
+                ]
+                for candidate in sibling_indices:
+                    sorted_indices.remove(candidate)
+                retract_indices.extend(sibling_indices)
+
+            # CFG siblings are one scheduling unit. Retracting only one leaves
+            # a partial group in decode and an orphan in the waiting queue.
+            for retract_idx in retract_indices:
+                retracted_req = self.reqs[retract_idx]
+                retracted_reqs.append(retracted_req)
+                # Do not insert into the tree: this path needs space now.
+                self.release_req(
+                    retract_idx, len(sorted_indices), server_args
+                )
 
         reqs_to_abort: List[Req] = []
         if len(sorted_indices) <= 1 and not self.check_decode_mem(
@@ -2329,9 +2347,17 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             pin_memory=is_pin_memory_available(self.device),
         ).to(self.device, non_blocking=True)
 
+        # EXTEND tensors are flattened by token while most fields below are
+        # indexed by request.  ``filter_incomplete_groups`` can remove a CFG
+        # sibling after ``prepare_for_extend`` has already materialized those
+        # flattened tensors.  Keep both layouts in sync; otherwise the worker
+        # batch carries (for example) four requests and five prefix lengths,
+        # and request-cache/model position preparation consumes the wrong
+        # request's rows.
+        self._filter_extend_fields(keep_indices, keep_indices_device)
+
         if self.model_config.is_encoder_decoder:
-            self.encoder_lens = self.encoder_lens[keep_indices_device]
-            self.encoder_lens_cpu = [self.encoder_lens_cpu[i] for i in keep_indices]
+            self._filter_encoder_decoder_fields(keep_indices, keep_indices_device)
 
         self.reqs = [self.reqs[i] for i in keep_indices]
         if self.multimodal_inputs is not None:
@@ -2372,6 +2398,104 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                 has_been_filtered=has_been_filtered,
             )
 
+    def _filter_extend_fields(self, keep_indices, keep_indices_device):
+        if not self.forward_mode.is_extend() or self.extend_lens is None:
+            return
+
+        old_extend_lens = list(self.extend_lens)
+        if len(old_extend_lens) != len(self.reqs):
+            # A completed EXTEND batch can already have been merged into the
+            # running decode batch. Its flattened prefill tensors are dead at
+            # that point and merge_batch intentionally does not extend this
+            # metadata. Only fresh, internally complete EXTEND batches need
+            # token-layout filtering before their forward pass.
+            return
+
+        token_indices = []
+        offset = 0
+        keep_set = set(keep_indices)
+        for index, length in enumerate(old_extend_lens):
+            length = int(length)
+            if index in keep_set:
+                token_indices.extend(range(offset, offset + length))
+            offset += length
+        token_indices_device = torch.tensor(
+            token_indices,
+            dtype=torch.int64,
+            pin_memory=is_pin_memory_available(self.device),
+        ).to(self.device, non_blocking=True)
+
+        for field in ("input_ids", "out_cache_loc", "input_embeds", "token_type_ids"):
+            value = getattr(self, field, None)
+            if value is not None:
+                setattr(self, field, value[token_indices_device])
+
+        old_prefix_lens = list(self.prefix_lens)
+        old_logprob_start_lens = list(self.extend_logprob_start_lens)
+        self.prefix_lens = [old_prefix_lens[i] for i in keep_indices]
+        self.extend_lens = [old_extend_lens[i] for i in keep_indices]
+        self.extend_logprob_start_lens = [
+            old_logprob_start_lens[i] for i in keep_indices
+        ]
+        self.extend_num_tokens = sum(self.extend_lens)
+
+        if self.extend_input_logprob_token_ids is not None:
+            logprob_indices = []
+            offset = 0
+            for index, (length, start) in enumerate(
+                zip(old_extend_lens, old_logprob_start_lens)
+            ):
+                count = max(int(length) - int(start), 0)
+                if index in keep_set:
+                    logprob_indices.extend(range(offset, offset + count))
+                offset += count
+            logprob_indices_device = torch.tensor(
+                logprob_indices,
+                dtype=torch.int64,
+                pin_memory=is_pin_memory_available(self.device),
+            ).to(self.device, non_blocking=True)
+            self.extend_input_logprob_token_ids = (
+                self.extend_input_logprob_token_ids[logprob_indices_device]
+            )
+
+        if self.dimensions is not None:
+            self.dimensions = [self.dimensions[i] for i in keep_indices]
+
+    def _filter_encoder_decoder_fields(self, keep_indices, keep_indices_device):
+        """Keep request- and token-indexed encoder metadata aligned."""
+
+        old_encoder_lens_cpu = list(self.encoder_lens_cpu)
+        old_encoder_cached = (
+            list(self.encoder_cached) if self.encoder_cached is not None else None
+        )
+
+        if self.encoder_out_cache_loc is not None and old_encoder_cached is not None:
+            encoder_token_indices = []
+            offset = 0
+            keep_set = set(keep_indices)
+            for index, (length, cached) in enumerate(
+                zip(old_encoder_lens_cpu, old_encoder_cached)
+            ):
+                if cached:
+                    continue
+                length = int(length)
+                if index in keep_set:
+                    encoder_token_indices.extend(range(offset, offset + length))
+                offset += length
+            encoder_token_indices_device = torch.tensor(
+                encoder_token_indices,
+                dtype=torch.int64,
+                pin_memory=is_pin_memory_available(self.device),
+            ).to(self.device, non_blocking=True)
+            self.encoder_out_cache_loc = self.encoder_out_cache_loc[
+                encoder_token_indices_device
+            ]
+
+        self.encoder_lens = self.encoder_lens[keep_indices_device]
+        self.encoder_lens_cpu = [old_encoder_lens_cpu[i] for i in keep_indices]
+        if old_encoder_cached is not None:
+            self.encoder_cached = [old_encoder_cached[i] for i in keep_indices]
+
     def merge_batch(self, other: "ScheduleBatch"):
         # In the regular scheduler path:
         # 1) self is always prefill, whose seq_lens is not a future
@@ -2391,6 +2515,20 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         if self.model_config.is_encoder_decoder:
             self.encoder_lens = torch.cat([self.encoder_lens, other.encoder_lens])
             self.encoder_lens_cpu.extend(other.encoder_lens_cpu)
+            # ``encoder_cached`` is request-indexed just like ``encoder_lens``.
+            # ``other`` has already completed its forward whenever it reaches
+            # merge_batch (completed prefill joining decode, or running decode
+            # joining a mixed batch), so its encoder output is cached even if
+            # its prefill-time flag is still False.  Carrying that stale False
+            # makes the next filter index an already-consumed, empty
+            # encoder_out_cache_loc tensor.
+            if self.encoder_cached is not None and other.encoder_cached is not None:
+                self.encoder_cached.extend([True] * len(other.reqs))
+            else:
+                # Encoder-decoder batches prepared for either extend or decode
+                # always carry this field. Fail at the merge boundary with a
+                # useful invariant error instead of crashing later in filtering.
+                assert self.encoder_cached is None and other.encoder_cached is None
         self.req_pool_indices = torch.cat(
             [self.req_pool_indices, other.req_pool_indices]
         )
@@ -2525,6 +2663,11 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             all_extend_in_batch=self.all_extend_in_batch,
             is_extend_in_batch=self.is_extend_in_batch,
             is_prefill_only=self.is_prefill_only,
+            # Overlap scheduling queues this lightweight copy for deferred
+            # output processing. Preserve the batch-level flag so that the
+            # copied batch still consumes the FULL hidden-state capture from
+            # its matching forward result instead of silently dropping it.
+            return_hidden_states=self.return_hidden_states,
             seq_lens_cpu=self.seq_lens_cpu,
             enable_overlap=self.enable_overlap,
             mamba_track_indices=self.mamba_track_indices,

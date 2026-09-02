@@ -198,6 +198,41 @@ class LongcatFlashRouter(nn.Module):
         return logits
 
 
+_ZERO_EXPERT_MERGE_MODES = {"legacy_before_tp", "scaled_after_tp"}
+
+
+def _resolve_zero_expert_merge_mode(config: LongcatFlashConfig) -> str:
+    mode = getattr(config, "zero_expert_merge_mode", "scaled_after_tp")
+    if mode not in _ZERO_EXPERT_MERGE_MODES:
+        raise ValueError(
+            "zero_expert_merge_mode must be 'legacy_before_tp' or "
+            f"'scaled_after_tp', got {mode!r}"
+        )
+    return mode
+
+
+def _merge_zero_expert_output(
+    routed_output: torch.Tensor,
+    zero_expert_output: Optional[torch.Tensor],
+    *,
+    tp_size: int,
+    routed_scaling_factor: float,
+    mode: str,
+) -> torch.Tensor:
+    """Merge routed and identity experts using one explicit model contract."""
+    if mode not in _ZERO_EXPERT_MERGE_MODES:
+        raise ValueError(f"unsupported zero-expert merge mode: {mode!r}")
+    if zero_expert_output is not None and mode == "legacy_before_tp":
+        routed_output += zero_expert_output.to(routed_output.device)
+    if tp_size > 1:
+        routed_output = tensor_model_parallel_all_reduce(routed_output)
+    if zero_expert_output is not None and mode == "scaled_after_tp":
+        routed_output += zero_expert_output.to(
+            routed_output.device
+        ) * routed_scaling_factor
+    return routed_output
+
+
 class LongcatFlashMoE(nn.Module):
 
     def __init__(
@@ -215,6 +250,7 @@ class LongcatFlashMoE(nn.Module):
         self.top_k = config.moe_topk
         self.zero_expert_num = config.zero_expert_num
         self.zero_expert_type = config.zero_expert_type
+        self.zero_expert_merge_mode = _resolve_zero_expert_merge_mode(config)
 
         if config.rounter_params_dtype == "float32":
             self.rounter_params_dtype = torch.float32
@@ -291,11 +327,18 @@ class LongcatFlashMoE(nn.Module):
         final_hidden_states = self.experts(hidden_states, topk_output)
         final_hidden_states *= self.routed_scaling_factor
 
-        if self.zero_expert_type is not None and hidden_states.shape[0] > 0:
-            final_hidden_states += zero_expert_result.to(final_hidden_states.device)
-
-        if self.tp_size > 1:
-            final_hidden_states = tensor_model_parallel_all_reduce(final_hidden_states)
+        zero_output = (
+            zero_expert_result
+            if self.zero_expert_type is not None and hidden_states.shape[0] > 0
+            else None
+        )
+        final_hidden_states = _merge_zero_expert_output(
+            final_hidden_states,
+            zero_output,
+            tp_size=self.tp_size,
+            routed_scaling_factor=self.routed_scaling_factor,
+            mode=self.zero_expert_merge_mode,
+        )
 
         return final_hidden_states.view(num_tokens, hidden_dim)
 
@@ -519,6 +562,7 @@ class LongcatFlashModel(nn.Module):
                 num_embeddings_text=config.vocab_size_text,
                 # lion ckpt 提供 embP → oe_m_padding_size；老 ckpt getattr 兜底 None
                 oe_m_padding_size=getattr(config, "oe_m_padding_size", None),
+                ignored_token_ids=getattr(config, "ignored_token_ids", None),
             )
         else:
             self.use_ngram_embedding = False

@@ -27,7 +27,7 @@ logger = logging.getLogger(__name__)
 import os
 import random
 from collections import Counter, defaultdict
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from enum import Enum, auto
 from typing import TYPE_CHECKING, Dict, List, Optional, Set, Union
 
@@ -389,6 +389,7 @@ class PrefillAdder:
         prefill_max_requests: Optional[int] = None,
         prefill_delayer_single_pass: Optional[PrefillDelayerSinglePassExecutor] = None,
         dllm_config: Optional[DllmConfig] = None,
+        existing_chunked_req: Optional[Req] = None,
     ):
         self.page_size = page_size
         self.tree_cache = tree_cache
@@ -410,7 +411,7 @@ class PrefillAdder:
         self.req_states = None
         self.can_run_list = []
         self.preempt_list = []
-        self.new_chunked_req = None
+        self.chunked_req = existing_chunked_req
         self.log_hit_tokens = 0
         # TODO(lsyin): report the real input tokens excluding page alignment
         self.log_input_tokens = 0
@@ -626,7 +627,9 @@ class PrefillAdder:
                 return required if required <= int(available) else 0
         return proposed
 
-    def add_chunked_req(self, req: Req):
+    def add_chunked_req(self):
+        req = self.chunked_req
+        assert req is not None
         if self.dllm_config is not None:
             _rem_tokens = self._get_dllm_remain_tokens()
         else:
@@ -659,8 +662,15 @@ class PrefillAdder:
             ),
         )
 
-        # Return if chunked prefill not finished
-        return req if truncated else None
+        self.chunked_req = req if truncated else None
+
+    def _chunk_owner_blocks(self, input_tokens: int) -> bool:
+        """Return whether admitting this request would need a second chunk owner."""
+        return (
+            self.chunked_req is not None
+            and self.rem_chunk_tokens is not None
+            and input_tokens > self.rem_chunk_tokens
+        )
 
     @contextmanager
     def _lock_node(self, last_node: TreeNode):
@@ -677,12 +687,128 @@ class PrefillAdder:
             else:
                 self.tree_cache.dec_lock_ref(last_node)
 
+    def _group_admission_fits(self, reqs: List[Req]) -> bool:
+        """Conservatively check that every member can be committed.
+
+        Grouped requests (for example CFG siblings) are an atomic scheduling
+        unit.  ``add_one_req`` mutates cache locks, request chunk metadata and
+        the adder's budgets, so discovering that the final sibling does not fit
+        after committing the first one is not safely recoverable by filtering
+        ``can_run_list``.  This check deliberately assumes every host-cache hit
+        misses and rejects group-level chunking; both choices overestimate the
+        resources needed and therefore make a successful check safe to commit.
+
+        Callers must hold ``group_admission`` while committing the requests so
+        prefix-cache eviction cannot invalidate the budget snapshot between
+        this check and the individual ``add_one_req`` calls.
+        """
+
+        if not reqs:
+            return False
+
+        current_count = len(self.can_run_list)
+        group_count = len(reqs)
+        if (
+            self.nsa_prefill_cp_in_seq_split
+            or self.prefill_context_parallel_enabled
+        ) and current_count + group_count > 1:
+            return False
+        if (
+            self.prefill_max_requests is not None
+            and current_count + group_count > self.prefill_max_requests
+        ):
+            return False
+        if self.dllm_config is not None:
+            # DLLM admission can truncate requests to a block boundary.  It
+            # needs its own group-aware transaction rather than sharing the
+            # causal-prefill estimator below.
+            return False
+        if any(
+            req.sampling_params.ignore_eos
+            and getattr(self.tree_cache, "disable", True)
+            for req in reqs
+        ):
+            # The ignore-EOS path maintains an additional req_states packing
+            # model.  Do not claim atomic admission without simulating it.
+            return False
+        if self.prefill_delayer_single_pass is not None and not (
+            self.prefill_delayer_single_pass.negotiate_should_allow_prefill(
+                local_prefillable=True,
+                running_batch=self.running_batch.batch_size(),
+                max_prefill_bs=self.max_prefill_bs,
+                max_running_requests=self.max_running_requests,
+            )
+        ):
+            return False
+
+        total_offset = 0
+        current_offset = 0
+        rem_input_tokens = self.rem_input_tokens
+        rem_chunk_tokens = self.rem_chunk_tokens
+        rem_total_tokens = self.rem_total_tokens
+        cur_rem_tokens = self.cur_rem_tokens
+
+        for index, req in enumerate(reqs):
+            # Use the full extend length instead of subtracting host hits.  A
+            # failed/partial load-back can only make the real admission equal
+            # to this estimate; a successful load reduces the extend budget by
+            # the same storage it makes non-evictable.
+            raw_extend_tokens = max(int(req.extend_input_len), 0)
+            input_tokens = self.ceil_paged_tokens(raw_extend_tokens)
+            max_new_tokens = min(
+                max(int(req.sampling_params.max_new_tokens), 0),
+                CLIP_MAX_NEW_TOKENS,
+            )
+
+            if raw_extend_tokens + max_new_tokens >= (
+                rem_total_tokens - total_offset
+            ):
+                return False
+            if input_tokens >= rem_input_tokens and current_count + index != 0:
+                return False
+
+            # Only one chunk owner is representable.  Starting a chunk for one
+            # sibling would necessarily split the group, so grouped requests
+            # must all fit as complete prefills in this round.
+            if rem_chunk_tokens is not None and input_tokens > rem_chunk_tokens:
+                return False
+
+            total_offset += input_tokens + max_new_tokens + self.page_size
+            current_offset += input_tokens + self.page_size
+            rem_input_tokens -= input_tokens
+            if rem_chunk_tokens is not None:
+                rem_chunk_tokens -= input_tokens
+
+            if index + 1 < group_count:
+                if (
+                    rem_total_tokens - total_offset <= 0
+                    or cur_rem_tokens - current_offset <= 0
+                    or rem_input_tokens <= 0
+                    or (
+                        rem_chunk_tokens is not None
+                        and rem_chunk_tokens <= 0
+                    )
+                ):
+                    return False
+
+        return True
+
+    @contextmanager
+    def group_admission(self, reqs: List[Req]):
+        """Fence prefix eviction and yield whether an entire group fits."""
+
+        with ExitStack() as locks:
+            for req in reqs:
+                locks.enter_context(self._lock_node(req.last_node))
+            yield self._group_admission_fits(reqs)
+
     def add_one_req_ignore_eos(self, req: Req):
         # Early exit if no enough tokens for the input tokens
-        if self.ceil_paged_tokens(req.extend_input_len) > min(
-            self.cur_rem_tokens, self.rem_total_tokens
-        ):
+        input_tokens = self.ceil_paged_tokens(req.extend_input_len)
+        if input_tokens > min(self.cur_rem_tokens, self.rem_total_tokens):
             return AddReqResult.NO_TOKEN
+        if self._chunk_owner_blocks(input_tokens):
+            return AddReqResult.OTHER
 
         def add_req_state(r, insert_sort=False):
             new_token_ratio = (
@@ -761,18 +887,17 @@ class PrefillAdder:
             )
             if trunc_len <= 0:
                 return AddReqResult.OTHER
+            assert self.chunked_req is None
 
             req.set_extend_input_len(trunc_len)
             req.fill_ids = req.fill_ids[: len(req.prefix_indices) + trunc_len]
             self.can_run_list.append(req)
-            self.new_chunked_req = req
             self._update_prefill_budget(0, trunc_len, 0)
+            self.chunked_req = req
 
         return self.budget_state()
 
-    def add_one_req(
-        self, req: Req, has_chunked_req: bool, truncation_align_size: Optional[int]
-    ):
+    def add_one_req(self, req: Req, truncation_align_size: Optional[int]):
         if (self.prefill_delayer_single_pass is not None) and (
             not self.prefill_delayer_single_pass.negotiate_should_allow_prefill(
                 local_prefillable=True,
@@ -812,6 +937,9 @@ class PrefillAdder:
         if real_input_tokens >= self.rem_input_tokens and len(self.can_run_list) != 0:
             return AddReqResult.OTHER
 
+        if self._chunk_owner_blocks(real_input_tokens):
+            return AddReqResult.OTHER
+
         with self._lock_node(req.last_node):
             # self.rem_total_tokens may decrease after the lock acquisition
             if total_tokens >= self.rem_total_tokens:
@@ -833,6 +961,9 @@ class PrefillAdder:
             input_tokens = self.ceil_paged_tokens(req.extend_input_len)
 
             if input_tokens >= self.rem_input_tokens and len(self.can_run_list) != 0:
+                return AddReqResult.OTHER
+
+            if self._chunk_owner_blocks(input_tokens):
                 return AddReqResult.OTHER
 
             if self.dllm_config is not None:
@@ -891,16 +1022,17 @@ class PrefillAdder:
                         f"boundary={prefix_len + trunc_len} "
                         f"align={truncation_align_size}"
                     )
+                assert self.chunked_req is None
 
                 # Chunked prefill
                 req.set_extend_input_len(trunc_len)
                 req.fill_ids = req.fill_ids[: len(req.prefix_indices) + trunc_len]
 
                 self.can_run_list.append(req)
-                self.new_chunked_req = req
 
                 self._req_inc_lock_ref(req)
                 self._update_prefill_budget(prefix_len, trunc_len, 0)
+                self.chunked_req = req
 
         return self.budget_state()
 

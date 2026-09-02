@@ -21,6 +21,7 @@ from sglang.srt.layers.dp_attention import (
     get_attention_dp_size,
     is_dp_attention_enabled,
 )
+from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
 from sglang.srt.managers.utils import (
     GenerationBatchResult,
@@ -930,6 +931,29 @@ class SchedulerPPMixin:
                 **tensor_dict,
                 **logprob_dict,
             }
+        if batch.return_hidden_states:
+            # Hidden-state return is produced only on the last pipeline stage,
+            # while request output processing runs on the first. Carry the FULL
+            # tensor through the existing typed PP output message rather than
+            # trying to reconstruct it from intermediate pipeline activations.
+            # The immutable extend lengths belong to this exact forward result
+            # and are required to split dense or uniformly padded row blocks.
+            logits_output = result.logits_output
+            hidden_states = (
+                None if logits_output is None else logits_output.hidden_states
+            )
+            if hidden_states is None:
+                raise RuntimeError(
+                    "PP hidden-state return has no FULL hidden-state tensor"
+                )
+            if result.extend_input_len_per_req is None:
+                raise RuntimeError(
+                    "PP hidden-state return has no immutable extend lengths"
+                )
+            tensor_dict["hidden_states"] = hidden_states
+            tensor_dict["extend_input_len_per_req"] = (
+                result.extend_input_len_per_req
+            )
         return tensor_dict
 
     def _pp_send_dict_to_next_stage(
@@ -1031,6 +1055,23 @@ class SchedulerPPMixin:
                 extend_input_len_per_req,
                 extend_logprob_start_len_per_req,
             ) = get_logprob_from_pp_outputs(pp_outputs)
+        if batch.return_hidden_states:
+            # Logprob reconstruction intentionally omits large hidden tensors.
+            # Reattach the explicitly transported FULL capture, or construct a
+            # minimal logits envelope for hidden-state-only requests. Both paths
+            # then use the ordinary prefill output processor and its compact
+            # dense/padded layout validation.
+            hidden_states = pp_outputs["hidden_states"]
+            extend_input_len_per_req = pp_outputs[
+                "extend_input_len_per_req"
+            ]
+            if logits_output is None:
+                logits_output = LogitsProcessorOutput(
+                    next_token_logits=None,
+                    hidden_states=hidden_states,
+                )
+            else:
+                logits_output.hidden_states = hidden_states
         batch.output_ids = pp_outputs["next_token_ids"]
         output_result = GenerationBatchResult(
             logits_output=logits_output,

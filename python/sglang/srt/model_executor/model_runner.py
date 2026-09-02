@@ -107,6 +107,7 @@ from sglang.srt.layers.dp_attention import (
     set_is_extend_in_batch,
 )
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+from sglang.srt.layers.ngram_ignore import parse_ignore_token_ids
 from sglang.srt.layers.moe.routed_experts_capturer import (
     RoutedExpertsCapturer,
     get_global_experts_capturer,
@@ -2397,6 +2398,13 @@ class ModelRunner(ModelRunnerKVCacheMixin):
                 dtype=torch.int32,
                 device=self.device,
             )
+            self.ngram_ignore_tokens = torch.tensor(
+                parse_ignore_token_ids(
+                    getattr(self.model_config.hf_config, "ignored_token_ids", None)
+                ),
+                dtype=torch.int32,
+                device=self.device,
+            )
             chunked_prefill_size = self.server_args.chunked_prefill_size
             assert (
                 chunked_prefill_size is not None and chunked_prefill_size > 0
@@ -2426,7 +2434,7 @@ class ModelRunner(ModelRunnerKVCacheMixin):
             row_indices=forward_batch.req_pool_indices,
             column_starts=ngram_embedding_info.out_column_starts,
             req_lens=torch.ones_like(ngram_embedding_info.out_column_starts),
-            ignore_tokens=None,
+            ignore_tokens=self.ngram_ignore_tokens,
         )
 
     def init_device_graphs(self):
@@ -2653,8 +2661,23 @@ class ModelRunner(ModelRunnerKVCacheMixin):
             RequestCache.get_instance().read_from_request_cache_wrapper(forward_batch)
             
     def finish_request_cache_forward(self, forward_batch):
-        if self.server_args.enable_request_cache:
+        if (
+            self.server_args.enable_request_cache
+            or self.server_args.enable_omni_kv_cache
+        ):
             RequestCache.get_instance().finish_forward(forward_batch)
+
+    def record_request_cache_input_stream(self, forward_batch):
+        """Fence temporary request-cache inputs on exceptional exits."""
+        if not self.server_args.enable_request_cache:
+            return
+        hook = getattr(
+            RequestCache.get_instance(),
+            "record_request_cache_input_stream",
+            None,
+        )
+        if callable(hook):
+            hook(forward_batch)
 
     def read_from_request_cache(
         self, forward_batch, bs, prefix_lens, extend_lens, reqs
@@ -2834,31 +2857,11 @@ class ModelRunner(ModelRunnerKVCacheMixin):
     ) -> ModelRunnerOutput:
         self.forward_pass_id += 1
 
-        with get_global_expert_distribution_recorder().with_forward_pass(
-            self.forward_pass_id,
-            forward_batch,
-        ) as recorder_outputs:
-            output = self._forward_raw(
+        try:
+            with get_global_expert_distribution_recorder().with_forward_pass(
+                self.forward_pass_id,
                 forward_batch,
-                skip_attn_backend_init,
-                pp_proxy_tensors,
-                reinit_attn_backend,
-                split_forward_count,
-            )
-            elastic_ep_state = ElasticEPStateManager.instance()
-            if (
-                elastic_ep_state is not None
-                and not elastic_ep_state.is_active_equal_last()
-            ):
-                elastic_ep_state.snapshot_active_to_last()
-                elastic_ep_state.sync_active_to_cpu()
-                logging.info("EPLB due to rank faults")
-                gen = self.eplb_manager.rebalance()
-                while True:
-                    try:
-                        next(gen)
-                    except StopIteration:
-                        break
+            ) as recorder_outputs:
                 output = self._forward_raw(
                     forward_batch,
                     skip_attn_backend_init,
@@ -2866,6 +2869,33 @@ class ModelRunner(ModelRunnerKVCacheMixin):
                     reinit_attn_backend,
                     split_forward_count,
                 )
+                elastic_ep_state = ElasticEPStateManager.instance()
+                if (
+                    elastic_ep_state is not None
+                    and not elastic_ep_state.is_active_equal_last()
+                ):
+                    elastic_ep_state.snapshot_active_to_last()
+                    elastic_ep_state.sync_active_to_cpu()
+                    logging.info("EPLB due to rank faults")
+                    gen = self.eplb_manager.rebalance()
+                    while True:
+                        try:
+                            next(gen)
+                        except StopIteration:
+                            break
+                    output = self._forward_raw(
+                        forward_batch,
+                        skip_attn_backend_init,
+                        pp_proxy_tensors,
+                        reinit_attn_backend,
+                        split_forward_count,
+                    )
+        except BaseException:
+            # A Python exception can be raised after accelerator consumers have
+            # already been queued. Preserve their storage lifetime, but never
+            # run finish_forward here: failed forwards must not publish KV.
+            self.record_request_cache_input_stream(forward_batch)
+            raise
         self.finish_request_cache_forward(forward_batch)
         output.expert_distribution_metrics = recorder_outputs.get("metrics")
 
@@ -3031,7 +3061,16 @@ class ModelRunner(ModelRunnerKVCacheMixin):
         forward_batch: ForwardBatch,
     ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
         if self.model_emb_base_loop:
-            next_token_ids, output_tensor_dict = self.model.sample(forward_batch, self.sample_inner, logits_output)
+            try:
+                next_token_ids, output_tensor_dict = self.model.sample(
+                    forward_batch, self.sample_inner, logits_output
+                )
+            except BaseException:
+                # Model-owned sampling may enqueue a final consumer before
+                # raising. It is not safe to publish outputs, but its inputs
+                # still need allocator stream ownership.
+                self.record_request_cache_input_stream(forward_batch)
+                raise
             batch_size = next_token_ids.shape[0]
             self.write_to_request_cache_sample(forward_batch, batch_size, next_token_ids, output_tensor_dict, self.enable_overlap)
             return next_token_ids, output_tensor_dict

@@ -2,6 +2,8 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import torch
+
 from sglang.srt.managers.schedule_batch import Req
 from sglang.srt.managers.schedule_policy import AddReqResult, PrefillAdder
 from sglang.srt.mem_cache.base_prefix_cache import (
@@ -77,6 +79,21 @@ class TestPrefillAdder(CustomTestCase):
         req.sampling_params = SimpleNamespace(max_new_tokens=max_new_tokens)
         req.time_stats = SimpleNamespace(wait_queue_entry_time=wait_time)
         req.finished.return_value = False
+        return req
+
+    def create_prefill_req(self, rid, input_len, atomic_ranges=None):
+        req = self.create_mock_req(rid, priority=0, max_new_tokens=16)
+        req.extend_input_len = input_len
+        req.host_hit_length = 0
+        req.prefix_indices = []
+        req.fill_ids = list(range(input_len))
+        req.origin_input_ids = list(range(input_len))
+        req.last_node = MagicMock()
+        req.prefill_atomic_ranges = list(atomic_ranges or [])
+        req.sampling_params.ignore_eos = False
+        req.set_extend_input_len.side_effect = lambda size: setattr(
+            req, "extend_input_len", size
+        )
         return req
 
     def create_adder(self, running_batch, **kwargs):
@@ -383,9 +400,7 @@ class TestPrefillAdder(CustomTestCase):
         req1.last_node = MagicMock()
         req1.sampling_params.ignore_eos = False
 
-        result1 = adder.add_one_req(
-            req1, has_chunked_req=False, truncation_align_size=None
-        )
+        result1 = adder.add_one_req(req1, truncation_align_size=None)
 
         self.assertEqual(len(adder.can_run_list), 1)
         self.assertEqual(adder.rem_chunk_tokens, 0)  # 56 - 56
@@ -417,9 +432,7 @@ class TestPrefillAdder(CustomTestCase):
         req2.last_node = MagicMock()
         req2.sampling_params.ignore_eos = False
 
-        result2 = adder2.add_one_req(
-            req2, has_chunked_req=False, truncation_align_size=None
-        )
+        result2 = adder2.add_one_req(req2, truncation_align_size=None)
 
         self.assertEqual(len(adder2.can_run_list), 1)
         self.assertEqual(adder2.rem_chunk_tokens, 3)  # 59 - 56 = 3 remaining
@@ -434,9 +447,7 @@ class TestPrefillAdder(CustomTestCase):
         req3.last_node = MagicMock()
         req3.sampling_params.ignore_eos = False
 
-        result3 = adder2.add_one_req(
-            req3, has_chunked_req=False, truncation_align_size=None
-        )
+        result3 = adder2.add_one_req(req3, truncation_align_size=None)
 
         self.assertEqual(len(adder2.can_run_list), 2)
         self.assertEqual(adder2.rem_chunk_tokens, 0)  # 3 - 3 = 0
@@ -470,6 +481,318 @@ class TestPrefillAdder(CustomTestCase):
         self.assertEqual(
             PrefillAdder._align_chunk_to_atomic_ranges(req, 100, 128, 256), 0
         )
+
+    def test_existing_atomic_chunk_blocks_a_second_chunk_owner(self):
+        self.mock_token_allocator.available_size.return_value = 1000
+        old_req = self.create_prefill_req(
+            "old", input_len=12, atomic_ranges=[[0, 5], [6, 12]]
+        )
+        adder = self.create_adder(
+            self.create_running_batch(),
+            rem_input_tokens=1000,
+            rem_chunk_tokens=8,
+            existing_chunked_req=old_req,
+        )
+
+        adder.add_chunked_req()
+        self.assertEqual(old_req.extend_input_len, 6)
+        self.assertEqual(adder.rem_chunk_tokens, 2)
+
+        new_req = self.create_prefill_req("new", input_len=5)
+        result = adder.add_one_req(new_req, truncation_align_size=None)
+
+        self.assertEqual(result, AddReqResult.OTHER)
+        self.assertEqual(adder.can_run_list, [old_req])
+        self.assertIs(adder.chunked_req, old_req)
+        self.assertEqual(new_req.extend_input_len, 5)
+
+    def test_same_batch_cannot_create_two_chunk_owners(self):
+        self.mock_token_allocator.available_size.return_value = 1000
+        adder = self.create_adder(
+            self.create_running_batch(), rem_input_tokens=1000, rem_chunk_tokens=8
+        )
+        first_req = self.create_prefill_req(
+            "first", input_len=12, atomic_ranges=[[0, 5], [6, 12]]
+        )
+        second_req = self.create_prefill_req("second", input_len=5)
+
+        first_result = adder.add_one_req(first_req, truncation_align_size=None)
+        second_result = adder.add_one_req(second_req, truncation_align_size=None)
+
+        self.assertEqual(first_result, AddReqResult.CONTINUE)
+        self.assertEqual(second_result, AddReqResult.OTHER)
+        self.assertEqual(adder.can_run_list, [first_req])
+        self.assertIs(adder.chunked_req, first_req)
+        self.assertEqual(second_req.extend_input_len, 5)
+
+    def test_group_admission_rejects_partial_chunk_without_committing_locks(self):
+        self.mock_token_allocator.available_size.return_value = 1000
+        adder = self.create_adder(
+            self.create_running_batch(), rem_input_tokens=1000, rem_chunk_tokens=8
+        )
+        siblings = [
+            self.create_prefill_req("cfg-cond", input_len=5),
+            self.create_prefill_req("cfg-uncond", input_len=5),
+        ]
+
+        with adder.group_admission(siblings) as group_fits:
+            self.assertFalse(group_fits)
+
+        self.assertEqual(adder.can_run_list, [])
+        self.assertIsNone(adder.chunked_req)
+        self.assertEqual(adder.rem_chunk_tokens, 8)
+        self.assertEqual(adder.log_input_tokens, 0)
+        self.assertEqual(self.mock_tree_cache.inc_lock_ref.call_count, 2)
+        self.assertEqual(self.mock_tree_cache.dec_lock_ref.call_count, 2)
+
+    def test_group_admission_holds_reservation_until_all_siblings_commit(self):
+        self.mock_token_allocator.available_size.return_value = 1000
+        adder = self.create_adder(
+            self.create_running_batch(), rem_input_tokens=1000, rem_chunk_tokens=8
+        )
+        siblings = [
+            self.create_prefill_req("cfg-cond", input_len=4),
+            self.create_prefill_req("cfg-uncond", input_len=4),
+        ]
+
+        with adder.group_admission(siblings) as group_fits:
+            self.assertTrue(group_fits)
+            results = [
+                adder.add_one_req(req, truncation_align_size=None)
+                for req in siblings
+            ]
+
+        self.assertEqual(adder.can_run_list, siblings)
+        self.assertEqual(results, [AddReqResult.CONTINUE, AddReqResult.OTHER])
+        self.assertIsNone(adder.chunked_req)
+        self.assertEqual(adder.rem_chunk_tokens, 0)
+        # Two permanent request locks remain; all temporary reservation/add
+        # locks have been released.
+        self.assertEqual(
+            self.mock_tree_cache.inc_lock_ref.call_count
+            - self.mock_tree_cache.dec_lock_ref.call_count,
+            2,
+        )
+
+    def test_existing_chunk_owner_allows_complete_prefill(self):
+        self.mock_token_allocator.available_size.return_value = 1000
+        old_req = self.create_prefill_req(
+            "old", input_len=12, atomic_ranges=[[0, 5], [6, 12]]
+        )
+        adder = self.create_adder(
+            self.create_running_batch(),
+            rem_input_tokens=1000,
+            rem_chunk_tokens=8,
+            existing_chunked_req=old_req,
+        )
+        adder.add_chunked_req()
+
+        short_req = self.create_prefill_req("short", input_len=2)
+        result = adder.add_one_req(short_req, truncation_align_size=None)
+
+        self.assertEqual(result, AddReqResult.OTHER)
+        self.assertEqual(adder.can_run_list, [old_req, short_req])
+        self.assertIs(adder.chunked_req, old_req)
+        self.assertEqual(short_req.extend_input_len, 2)
+
+    def test_completed_owner_can_transfer_to_new_chunked_request(self):
+        self.mock_token_allocator.available_size.return_value = 1000
+        old_req = self.create_prefill_req("old", input_len=6)
+        adder = self.create_adder(
+            self.create_running_batch(),
+            rem_input_tokens=1000,
+            rem_chunk_tokens=8,
+            existing_chunked_req=old_req,
+        )
+
+        adder.add_chunked_req()
+        self.assertIsNone(adder.chunked_req)
+        self.assertEqual(adder.rem_chunk_tokens, 2)
+
+        new_req = self.create_prefill_req("new", input_len=5)
+        result = adder.add_one_req(new_req, truncation_align_size=None)
+
+        self.assertEqual(result, AddReqResult.OTHER)
+        self.assertEqual(adder.can_run_list, [old_req, new_req])
+        self.assertIs(adder.chunked_req, new_req)
+        self.assertEqual(new_req.extend_input_len, 2)
+
+    def test_ignore_eos_respects_existing_chunk_owner(self):
+        self.mock_token_allocator.available_size.return_value = 1000
+        self.mock_tree_cache.disable = True
+        old_req = self.create_prefill_req(
+            "old", input_len=12, atomic_ranges=[[0, 5], [6, 12]]
+        )
+        adder = self.create_adder(
+            self.create_running_batch(),
+            rem_input_tokens=1000,
+            rem_chunk_tokens=8,
+            existing_chunked_req=old_req,
+        )
+        adder.add_chunked_req()
+
+        new_req = self.create_prefill_req("new", input_len=5)
+        new_req.sampling_params.ignore_eos = True
+        result = adder.add_one_req(new_req, truncation_align_size=None)
+
+        self.assertEqual(result, AddReqResult.OTHER)
+        self.assertEqual(adder.can_run_list, [old_req])
+        self.assertIs(adder.chunked_req, old_req)
+        self.assertEqual(new_req.extend_input_len, 5)
+
+    def test_ignore_eos_owner_uses_page_aligned_chunk_budget(self):
+        self.mock_token_allocator.available_size.return_value = 1000
+        self.mock_tree_cache.disable = True
+        old_req = self.create_prefill_req("old", input_len=12)
+        adder = self.create_adder(
+            self.create_running_batch(),
+            page_size=64,
+            rem_input_tokens=1000,
+            rem_chunk_tokens=3,
+            existing_chunked_req=old_req,
+        )
+
+        short_req = self.create_prefill_req("short", input_len=3)
+        short_req.sampling_params.ignore_eos = True
+        result = adder.add_one_req(short_req, truncation_align_size=None)
+
+        self.assertEqual(result, AddReqResult.OTHER)
+        self.assertEqual(adder.can_run_list, [])
+        self.assertIs(adder.chunked_req, old_req)
+        self.assertEqual(adder.rem_chunk_tokens, 3)
+        self.assertEqual(adder.log_input_tokens, 0)
+
+    def test_chunk_owner_preserves_no_token_result_priority(self):
+        self.mock_token_allocator.available_size.return_value = 10
+        old_req = self.create_prefill_req("old", input_len=12)
+        adder = self.create_adder(
+            self.create_running_batch(),
+            rem_input_tokens=1000,
+            rem_chunk_tokens=2,
+            existing_chunked_req=old_req,
+        )
+
+        new_req = self.create_prefill_req("new", input_len=5)
+        result = adder.add_one_req(new_req, truncation_align_size=None)
+
+        self.assertEqual(result, AddReqResult.NO_TOKEN)
+        self.mock_tree_cache.inc_lock_ref.assert_not_called()
+        self.assertIs(adder.chunked_req, old_req)
+
+    def test_hunyuan_atomic_ranges_keep_a_single_chunk_owner(self):
+        self.mock_token_allocator.available_size.return_value = 300000
+        old_req = self.create_prefill_req("0094", input_len=15189)
+        old_req.prefix_indices = list(range(1216))
+        old_req.fill_ids = list(range(16405))
+        old_req.prefill_atomic_ranges = [
+            [1230, 6207],
+            [6211, 11188],
+            [11192, 16313],
+        ]
+        adder = self.create_adder(
+            self.create_running_batch(),
+            page_size=64,
+            rem_input_tokens=300000,
+            rem_chunk_tokens=8192,
+            existing_chunked_req=old_req,
+        )
+
+        adder.add_chunked_req()
+        self.assertEqual(old_req.extend_input_len, 4995)
+        self.assertEqual(adder.rem_chunk_tokens, 3136)
+
+        new_req = self.create_prefill_req(
+            "0085",
+            input_len=20195,
+            atomic_ranges=[[1230, 6095], [6099, 10724], [10728, 15593]],
+        )
+        result = adder.add_one_req(new_req, truncation_align_size=None)
+
+        self.assertEqual(result, AddReqResult.OTHER)
+        self.assertEqual(adder.can_run_list, [old_req])
+        self.assertIs(adder.chunked_req, old_req)
+        self.assertEqual(new_req.extend_input_len, 20195)
+
+    def test_chunk_owner_rejects_host_load_before_resource_mutation(self):
+        self.mock_token_allocator.available_size.return_value = 1000
+        old_req = self.create_prefill_req("old", input_len=12)
+        adder = self.create_adder(
+            self.create_running_batch(),
+            rem_input_tokens=1000,
+            rem_chunk_tokens=8,
+            existing_chunked_req=old_req,
+        )
+        new_req = self.create_prefill_req("new", input_len=16)
+        new_req.host_hit_length = 4
+
+        result = adder.add_one_req(new_req, truncation_align_size=None)
+
+        self.assertEqual(result, AddReqResult.OTHER)
+        self.mock_tree_cache.init_load_back.assert_not_called()
+        self.mock_tree_cache.inc_lock_ref.assert_not_called()
+        self.assertEqual(new_req.extend_input_len, 16)
+        self.assertEqual(new_req.prefix_indices, [])
+        self.assertEqual(adder.rem_chunk_tokens, 8)
+        self.assertIs(adder.chunked_req, old_req)
+
+    def test_chunk_owner_rechecks_after_host_load_failure(self):
+        self.mock_token_allocator.available_size.return_value = 1000
+        old_req = self.create_prefill_req("old", input_len=12)
+        adder = self.create_adder(
+            self.create_running_batch(),
+            rem_input_tokens=1000,
+            rem_chunk_tokens=8,
+            existing_chunked_req=old_req,
+        )
+        new_req = self.create_prefill_req("new", input_len=12)
+        new_req.host_hit_length = 5
+        new_req.prefix_indices = torch.empty(0, dtype=torch.int64)
+        new_req.last_host_node = MagicMock()
+        new_req.cache_protected_len = 0
+        fallback_node = MagicMock()
+        self.mock_tree_cache.init_load_back.return_value = (
+            torch.empty(0, dtype=torch.int64),
+            fallback_node,
+        )
+
+        result = adder.add_one_req(new_req, truncation_align_size=None)
+
+        self.assertEqual(result, AddReqResult.OTHER)
+        self.mock_tree_cache.init_load_back.assert_called_once()
+        self.assertEqual(new_req.extend_input_len, 12)
+        self.assertEqual(len(new_req.prefix_indices), 0)
+        self.assertEqual(adder.can_run_list, [])
+        self.assertEqual(adder.rem_chunk_tokens, 8)
+        self.assertIs(adder.chunked_req, old_req)
+
+    def test_chunk_owner_allows_prefill_after_successful_host_load(self):
+        self.mock_token_allocator.available_size.return_value = 1000
+        old_req = self.create_prefill_req("old", input_len=12)
+        adder = self.create_adder(
+            self.create_running_batch(),
+            rem_input_tokens=1000,
+            rem_chunk_tokens=8,
+            existing_chunked_req=old_req,
+        )
+        new_req = self.create_prefill_req("new", input_len=12)
+        new_req.host_hit_length = 5
+        new_req.prefix_indices = torch.empty(0, dtype=torch.int64)
+        new_req.last_host_node = MagicMock()
+        new_req.cache_protected_len = 0
+        loaded_node = MagicMock()
+        self.mock_tree_cache.init_load_back.return_value = (
+            torch.arange(5, dtype=torch.int64),
+            loaded_node,
+        )
+
+        result = adder.add_one_req(new_req, truncation_align_size=None)
+
+        self.assertEqual(result, AddReqResult.CONTINUE)
+        self.assertEqual(new_req.extend_input_len, 7)
+        self.assertEqual(len(new_req.prefix_indices), 5)
+        self.assertEqual(adder.can_run_list, [new_req])
+        self.assertEqual(adder.rem_chunk_tokens, 1)
+        self.assertIs(adder.chunked_req, old_req)
 
 
 if __name__ == "__main__":

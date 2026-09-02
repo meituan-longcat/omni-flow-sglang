@@ -229,6 +229,10 @@ def _fwd_kernel(
     kv_indices,
     mask_ptr,
     mask_indptr,
+    block_ids_ptr,
+    route_mask_ptr,
+    noise_block_ids_ptr,
+    pad_mask_ptr,
     sink_ptr,
     window_kv_offset_ptr,
     sm_scale,
@@ -258,6 +262,11 @@ def _fwd_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     USE_CUSTOM_MASK: tl.constexpr,
+    USE_COMPACT_MASK: tl.constexpr,
+    HAS_BLOCK_IDS: tl.constexpr,
+    HAS_ROUTE_MASK: tl.constexpr,
+    HAS_NOISE_BLOCK_IDS: tl.constexpr,
+    HAS_PAD_MASK: tl.constexpr,
     IS_CAUSAL: tl.constexpr,
     SKIP_PREFIX_CUSTOM_MASK: tl.constexpr,
     STORE_TRANSPOSE: tl.constexpr,
@@ -433,7 +442,50 @@ def _fwd_kernel(
         mask_n = (start_n + offs_n) < cur_block_m_end
 
         final_mask = mask_m[:, None] & mask_n[None, :]
-        if USE_CUSTOM_MASK:
+        if USE_COMPACT_MASK:
+            q_local = cur_block_m * BLOCK_M + offs_m[:, None]
+            k_local = start_n + offs_n[None, :]
+            compact_allowed = q_local >= k_local
+            q_meta = cur_seq_extend_start_idx + q_local
+            k_meta = cur_seq_extend_start_idx + k_local
+            if HAS_BLOCK_IDS:
+                q_block = tl.load(
+                    block_ids_ptr + q_meta, mask=mask_m[:, None], other=-1
+                )
+                k_block = tl.load(
+                    block_ids_ptr + k_meta, mask=mask_n[None, :], other=-2
+                )
+                compact_allowed |= (q_block == k_block) & (q_block >= 0)
+            if HAS_ROUTE_MASK:
+                q_route = tl.load(
+                    route_mask_ptr + q_meta, mask=mask_m[:, None], other=0
+                )
+                k_route = tl.load(
+                    route_mask_ptr + k_meta, mask=mask_n[None, :], other=0
+                )
+                compact_allowed |= q_route & k_route
+            if HAS_NOISE_BLOCK_IDS:
+                q_noise = tl.load(
+                    noise_block_ids_ptr + q_meta,
+                    mask=mask_m[:, None],
+                    other=-1,
+                )
+                k_noise = tl.load(
+                    noise_block_ids_ptr + k_meta,
+                    mask=mask_n[None, :],
+                    other=-1,
+                )
+                compact_allowed &= (k_noise < 0) | (q_noise == k_noise)
+            if HAS_PAD_MASK:
+                q_valid = tl.load(
+                    pad_mask_ptr + q_meta, mask=mask_m[:, None], other=0
+                )
+                k_valid = tl.load(
+                    pad_mask_ptr + k_meta, mask=mask_n[None, :], other=0
+                )
+                compact_allowed &= q_valid & k_valid
+            final_mask &= compact_allowed
+        elif USE_CUSTOM_MASK:
             custom_mask = tl.load(
                 mask_ptr
                 + cur_seq_mask_start_idx
@@ -466,7 +518,7 @@ def _fwd_kernel(
             final_mask &= window_mask
 
         SKIP_TILE = False
-        if USE_CUSTOM_MASK or SLIDING_WINDOW_SIZE > 0:
+        if USE_CUSTOM_MASK or USE_COMPACT_MASK or SLIDING_WINDOW_SIZE > 0:
             SKIP_TILE = tl.max(tl.max(final_mask.to(tl.int32), axis=1), axis=0) == 0
 
         if not SKIP_TILE:
@@ -572,6 +624,7 @@ def extend_attention_fwd(
     sinks=None,
     window_kv_offsets=None,
     xai_temperature_len=-1,
+    compact_mask=None,
 ):
     """
     q_extend, k_extend, v_extend, o_extend: contiguous tensors
@@ -594,6 +647,15 @@ def extend_attention_fwd(
     kv_group_num = q_extend.shape[1] // k_extend.shape[1]
 
     USE_CUSTOM_MASK = custom_mask is not None
+    USE_COMPACT_MASK = compact_mask is not None
+    if USE_CUSTOM_MASK and USE_COMPACT_MASK:
+        raise ValueError("dense and compact attention masks are mutually exclusive")
+    block_ids = None if compact_mask is None else compact_mask.block_ids
+    route_mask = None if compact_mask is None else compact_mask.route_mask
+    noise_block_ids = (
+        None if compact_mask is None else compact_mask.noise_block_ids
+    )
+    pad_mask = None if compact_mask is None else compact_mask.pad_mask
     # Skip custom mask for prefix part
     SKIP_PREFIX_CUSTOM_MASK = skip_prefix_custom_mask
 
@@ -618,6 +680,10 @@ def extend_attention_fwd(
         kv_indices,
         custom_mask,
         mask_indptr,
+        block_ids,
+        route_mask,
+        noise_block_ids,
+        pad_mask,
         sinks,
         window_kv_offsets,
         sm_scale,
@@ -647,6 +713,11 @@ def extend_attention_fwd(
         Lq=Lq,
         Lv=Lv,
         USE_CUSTOM_MASK=USE_CUSTOM_MASK,
+        USE_COMPACT_MASK=USE_COMPACT_MASK,
+        HAS_BLOCK_IDS=block_ids is not None,
+        HAS_ROUTE_MASK=route_mask is not None,
+        HAS_NOISE_BLOCK_IDS=noise_block_ids is not None,
+        HAS_PAD_MASK=pad_mask is not None,
         IS_CAUSAL=is_causal,
         SKIP_PREFIX_CUSTOM_MASK=SKIP_PREFIX_CUSTOM_MASK,
         HAS_SINK=HAS_SINK,
@@ -706,6 +777,10 @@ def _fwd_kernel_unified(
     prefix_lens,
     mask_ptr,
     mask_indptr,
+    block_ids_ptr,
+    route_mask_ptr,
+    noise_block_ids_ptr,
+    pad_mask_ptr,
     sink_ptr,
     window_start_pos,
     sm_scale_withk,
@@ -731,6 +806,11 @@ def _fwd_kernel_unified(
     BLOCK_N: tl.constexpr,
     IS_CAUSAL: tl.constexpr,
     USE_CUSTOM_MASK: tl.constexpr,
+    USE_COMPACT_MASK: tl.constexpr,
+    HAS_BLOCK_IDS: tl.constexpr,
+    HAS_ROUTE_MASK: tl.constexpr,
+    HAS_NOISE_BLOCK_IDS: tl.constexpr,
+    HAS_PAD_MASK: tl.constexpr,
     HAS_SINK: tl.constexpr,
 ):
     """
@@ -806,8 +886,54 @@ def _fwd_kernel_unified(
         # Compute mask
         final_mask = mask_m[:, None] & mask_n[None, :]
 
-        # Apply custom mask if provided
-        if USE_CUSTOM_MASK:
+        # Compact masks apply only to the extend portion; resident prefix KV
+        # is causal history and remains fully visible.
+        if USE_COMPACT_MASK:
+            q_local = cur_block_m * BLOCK_M + offs_m[:, None]
+            k_total = start_n + offs_n[None, :]
+            k_is_extend = k_total >= cur_seq_prefix_len
+            k_local = k_total - cur_seq_prefix_len
+            compact_allowed = q_local >= k_local
+            q_meta = cur_seq_q_start_idx + q_local
+            k_meta = cur_seq_q_start_idx + k_local
+            meta_mask_n = mask_n[None, :] & k_is_extend
+            if HAS_BLOCK_IDS:
+                q_block = tl.load(
+                    block_ids_ptr + q_meta, mask=mask_m[:, None], other=-1
+                )
+                k_block = tl.load(
+                    block_ids_ptr + k_meta, mask=meta_mask_n, other=-2
+                )
+                compact_allowed |= (q_block == k_block) & (q_block >= 0)
+            if HAS_ROUTE_MASK:
+                q_route = tl.load(
+                    route_mask_ptr + q_meta, mask=mask_m[:, None], other=0
+                )
+                k_route = tl.load(
+                    route_mask_ptr + k_meta, mask=meta_mask_n, other=0
+                )
+                compact_allowed |= q_route & k_route
+            if HAS_NOISE_BLOCK_IDS:
+                q_noise = tl.load(
+                    noise_block_ids_ptr + q_meta,
+                    mask=mask_m[:, None],
+                    other=-1,
+                )
+                k_noise = tl.load(
+                    noise_block_ids_ptr + k_meta, mask=meta_mask_n, other=-1
+                )
+                compact_allowed &= (k_noise < 0) | (q_noise == k_noise)
+            if HAS_PAD_MASK:
+                q_valid = tl.load(
+                    pad_mask_ptr + q_meta, mask=mask_m[:, None], other=0
+                )
+                k_valid = tl.load(
+                    pad_mask_ptr + k_meta, mask=meta_mask_n, other=0
+                )
+                compact_allowed &= q_valid & k_valid
+            final_mask &= (~k_is_extend) | compact_allowed
+        # Apply dense custom mask if provided
+        elif USE_CUSTOM_MASK:
             custom_mask = tl.load(
                 mask_ptr
                 + cur_seq_mask_start_idx
@@ -820,7 +946,7 @@ def _fwd_kernel_unified(
             final_mask &= custom_mask
 
         # Apply causal mask for extend part
-        if IS_CAUSAL and not USE_CUSTOM_MASK:
+        if IS_CAUSAL and not USE_CUSTOM_MASK and not USE_COMPACT_MASK:
             # Determine if current KV block is in extend region
             # Only apply causal mask when both Q and K are in extend region
             q_idx = cur_block_m * BLOCK_M + offs_m[:, None]
@@ -856,7 +982,7 @@ def _fwd_kernel_unified(
 
         # Check if we can skip this tile
         SKIP_TILE = False
-        if USE_CUSTOM_MASK or SLIDING_WINDOW_SIZE > 0:
+        if USE_CUSTOM_MASK or USE_COMPACT_MASK or SLIDING_WINDOW_SIZE > 0:
             SKIP_TILE = tl.max(tl.max(final_mask.to(tl.int32), axis=1), axis=0) == 0
 
         if not SKIP_TILE:
@@ -968,6 +1094,7 @@ def extend_attention_fwd_unified(
     sinks=None,
     window_start_pos=None,
     xai_temperature_len=-1,
+    compact_mask=None,
 ):
     """
     Unified 1-stage extend attention for deterministic inference.
@@ -1005,6 +1132,15 @@ def extend_attention_fwd_unified(
     kv_group_num = q.shape[1] // k_buffer.shape[1]
 
     USE_CUSTOM_MASK = custom_mask is not None
+    USE_COMPACT_MASK = compact_mask is not None
+    if USE_CUSTOM_MASK and USE_COMPACT_MASK:
+        raise ValueError("dense and compact attention masks are mutually exclusive")
+    block_ids = None if compact_mask is None else compact_mask.block_ids
+    route_mask = None if compact_mask is None else compact_mask.route_mask
+    noise_block_ids = (
+        None if compact_mask is None else compact_mask.noise_block_ids
+    )
+    pad_mask = None if compact_mask is None else compact_mask.pad_mask
     HAS_SINK = sinks is not None
 
     # For sliding window attention, window_start_pos tracks the absolute position
@@ -1031,6 +1167,10 @@ def extend_attention_fwd_unified(
         prefix_lens,
         custom_mask,
         mask_indptr,
+        block_ids,
+        route_mask,
+        noise_block_ids,
+        pad_mask,
         sinks,
         window_start_pos,
         sm_scale * k_scale,
@@ -1056,6 +1196,11 @@ def extend_attention_fwd_unified(
         Lv=Lv,
         IS_CAUSAL=is_causal,
         USE_CUSTOM_MASK=USE_CUSTOM_MASK,
+        USE_COMPACT_MASK=USE_COMPACT_MASK,
+        HAS_BLOCK_IDS=block_ids is not None,
+        HAS_ROUTE_MASK=route_mask is not None,
+        HAS_NOISE_BLOCK_IDS=noise_block_ids is not None,
+        HAS_PAD_MASK=pad_mask is not None,
         HAS_SINK=HAS_SINK,
         num_warps=num_warps,
         num_stages=num_stages,

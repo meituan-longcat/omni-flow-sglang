@@ -36,6 +36,17 @@ def logit_capping_mod(logit_capping_method, logit_cap):
 
 
 @dataclass
+class CompactMaskMetadata:
+    """Packed O(E) metadata consumed directly by Triton extend kernels."""
+
+    block_ids: Optional[torch.Tensor] = None
+    route_mask: Optional[torch.Tensor] = None
+    noise_block_ids: Optional[torch.Tensor] = None
+    pad_mask: Optional[torch.Tensor] = None
+    full_attention: bool = False
+
+
+@dataclass
 class ForwardMetadata:
     attn_logits: torch.Tensor
     attn_lse: torch.Tensor
@@ -46,6 +57,7 @@ class ForwardMetadata:
     qo_indptr: torch.Tensor
     custom_mask: torch.Tensor
     mask_indptr: torch.Tensor
+    compact_mask: Optional[CompactMaskMetadata]
     # Sliding window
     window_kv_indptr: torch.Tensor
     window_kv_indices: torch.Tensor
@@ -247,18 +259,18 @@ class TritonAttnBackend(AttentionBackend):
         except Exception as exc:
             if required:
                 raise RuntimeError("required custom-mask RequestCache unavailable") from exc
-            return None, None
+            return None, None, None
         if _RC is None or not _RC.has_instance():
             if required:
                 raise RuntimeError("required custom-mask RequestCache has no instance")
-            return None, None
+            return None, None, None
         inst = _RC.get_instance()
         builder = getattr(inst, "build_extend_custom_mask", None)
         if builder is None:
             if required:
                 raise RuntimeError("RequestCache has no custom-mask builder dispatcher")
-            return None, None
-        mask, mask_indptr = builder(
+            return None, None, None
+        result = builder(
             forward_batch,
             qo_indptr,
             bs,
@@ -266,9 +278,56 @@ class TritonAttnBackend(AttentionBackend):
             mask_indptr_buf=self.mask_indptr,
             enable_deterministic=getattr(self, "enable_deterministic", False),
         )
+        if getattr(result, "abi", None) == "omni.segment_causal.v1":
+            total_extend = int(qo_indptr[-1].item())
+
+            def packed(name, dtype):
+                value = getattr(result, name, None)
+                if value is None:
+                    return None
+                value = value.reshape(-1).to(device=self.device, dtype=dtype)
+                if value.numel() != total_extend:
+                    raise RuntimeError(
+                        f"compact attention {name} has {value.numel()} rows; "
+                        f"expected {total_extend}"
+                    )
+                return value.contiguous()
+
+            compact = CompactMaskMetadata(
+                block_ids=packed("block_ids", torch.int64),
+                route_mask=packed("route_mask", torch.bool),
+                noise_block_ids=packed("noise_block_ids", torch.int64),
+                pad_mask=packed("pad_mask", torch.bool),
+                full_attention=bool(getattr(result, "full_attention", False)),
+            )
+            if compact.full_attention and any(
+                value is not None
+                for value in (
+                    compact.block_ids,
+                    compact.route_mask,
+                    compact.noise_block_ids,
+                    compact.pad_mask,
+                )
+            ):
+                raise RuntimeError(
+                    "full attention cannot carry restrictive compact metadata"
+                )
+            if not compact.full_attention and not any(
+                value is not None
+                for value in (
+                    compact.block_ids,
+                    compact.route_mask,
+                    compact.noise_block_ids,
+                    compact.pad_mask,
+                )
+            ):
+                raise RuntimeError("compact attention metadata is empty")
+            return None, None, compact
+
+        mask, mask_indptr = result
         if required and (mask is None or mask_indptr is None):
             raise RuntimeError("required extend custom mask was not built")
-        return mask, mask_indptr
+        return mask, mask_indptr, None
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         """Init auxiliary variables for triton attention backend."""
@@ -279,6 +338,7 @@ class TritonAttnBackend(AttentionBackend):
         window_kv_indices = None
         window_num_kv_splits = None
         window_kv_offsets = None
+        compact_mask = None
         spec_info = forward_batch.spec_info
 
         if forward_batch.forward_mode.is_decode_or_idle():
@@ -459,7 +519,7 @@ class TritonAttnBackend(AttentionBackend):
             # ``sglang.srt.mem_cache.request_cache`` — this fork imports no
             # omni_flow module statically. Returns (None, None) for plain-text
             # / unregistered batches so the default causal path is untouched.
-            custom_mask, mask_indptr = self._build_extend_custom_mask(
+            custom_mask, mask_indptr, compact_mask = self._build_extend_custom_mask(
                 forward_batch, qo_indptr, bs
             )
             attn_logits = None
@@ -477,6 +537,7 @@ class TritonAttnBackend(AttentionBackend):
             qo_indptr,
             custom_mask,
             mask_indptr,
+            compact_mask,
             window_kv_indptr,
             window_kv_indices,
             window_num_kv_splits,
@@ -565,6 +626,7 @@ class TritonAttnBackend(AttentionBackend):
         window_kv_indices = None
         window_num_kv_splits = None
         window_kv_offsets = None
+        compact_mask = None
 
         if forward_mode.is_decode_or_idle():
             if spec_info is None:
@@ -700,6 +762,7 @@ class TritonAttnBackend(AttentionBackend):
             qo_indptr,
             custom_mask,
             mask_indptr,
+            compact_mask,
             window_kv_indptr,
             window_kv_indices,
             window_num_kv_splits,
@@ -903,7 +966,10 @@ class TritonAttnBackend(AttentionBackend):
         # the kernel scans the full extend column range — under IS_CAUSAL it
         # stops at the diagonal block and would drop the within-block upper
         # triangle (k>q) that makes the image block bidirectional.
-        if self.forward_metadata.custom_mask is not None:
+        if (
+            self.forward_metadata.custom_mask is not None
+            or self.forward_metadata.compact_mask is not None
+        ):
             causal = False
 
         # Deterministic mode: use unified 1-stage kernel
@@ -955,6 +1021,14 @@ class TritonAttnBackend(AttentionBackend):
             sinks=sinks,
             window_kv_offsets=window_kv_offsets,
             xai_temperature_len=layer.xai_temperature_len,
+            compact_mask=(
+                None
+                if (
+                    self.forward_metadata.compact_mask is not None
+                    and self.forward_metadata.compact_mask.full_attention
+                )
+                else self.forward_metadata.compact_mask
+            ),
         )
         return o
 
@@ -1084,6 +1158,14 @@ class TritonAttnBackend(AttentionBackend):
             sinks=sinks,
             window_start_pos=window_start_pos,
             xai_temperature_len=layer.xai_temperature_len,
+            compact_mask=(
+                None
+                if (
+                    self.forward_metadata.compact_mask is not None
+                    and self.forward_metadata.compact_mask.full_attention
+                )
+                else self.forward_metadata.compact_mask
+            ),
         )
 
         return o

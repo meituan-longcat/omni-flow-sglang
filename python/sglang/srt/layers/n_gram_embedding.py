@@ -4,6 +4,11 @@ from torch.nn import Parameter
 
 from sglang.jit_kernel.ngram_embedding import compute_n_gram_ids
 from sglang.srt.layers.dp_attention import is_dp_attention_enabled
+from sglang.srt.layers.ngram_ignore import (
+    compact_token_id_ranges,
+    parse_ignore_token_ids,
+    token_id_range_mask,
+)
 from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 
@@ -19,6 +24,7 @@ class NgramEmbedding(torch.nn.Module):
         over_embedding_n: int,
         num_embeddings_text: int,
         oe_m_padding_size: int = None,
+        ignored_token_ids=None,
     ):
         super().__init__()
         assert (
@@ -33,6 +39,8 @@ class NgramEmbedding(torch.nn.Module):
         # 每段 vocab_size 会被 pad 到该值的倍数（fluentllm 训练侧公式，
         # lion ckpt 的 embP=16 就是这个）。
         self.oe_m_padding_size = oe_m_padding_size
+        ignored_ids = parse_ignore_token_ids(ignored_token_ids)
+        self.ignored_token_id_ranges = compact_token_id_ranges(ignored_ids)
         if num_embeddings_text is None:
             num_embeddings_text = num_embeddings
         self.word_embeder = VocabParallelEmbedding(
@@ -98,6 +106,10 @@ class NgramEmbedding(torch.nn.Module):
         self.exclusive_req_len_sums = torch.zeros(
             max_running_requests + 1, dtype=torch.int32, device=device
         )
+
+    def ignored_token_mask(self, input_ids: torch.Tensor) -> torch.Tensor:
+        """Return a CUDA Graph capture-safe mask for configured ignored IDs."""
+        return token_id_range_mask(input_ids, self.ignored_token_id_ranges)
 
     def load_weight(
         self, param: Parameter, weight_name: str, loaded_weight: torch.Tensor
@@ -189,10 +201,21 @@ class NgramEmbedding(torch.nn.Module):
             dtype=self.oe_projection.dtype,
             device=input_ids.device,
         )
-        all_hidden_states[0] = self.word_embeder(input_ids)
+        word_hidden_states = self.word_embeder(input_ids)
+        all_hidden_states[0] = word_hidden_states
         # oe_hidden_states: [12, seq_len, hidden_dim / 12]
         oe_hidden_states = self.oe_embeder(
             self.oe_n_gram_ids[: len(input_ids)].permute(1, 0).contiguous()
         )
         torch.bmm(oe_hidden_states, self.oe_projection, out=all_hidden_states[1:])
-        return all_hidden_states.mean(dim=0)
+        mean_hidden_states = all_hidden_states.mean(dim=0)
+        # torch.isin is not CUDA Graph capture-safe.  These ranges are fixed
+        # at model construction, so comparisons produce the same mask without
+        # invalidating decode graph capture.
+        if not self.ignored_token_id_ranges:
+            return mean_hidden_states
+        return torch.where(
+            self.ignored_token_mask(input_ids).unsqueeze(-1),
+            word_hidden_states.to(mean_hidden_states.dtype),
+            mean_hidden_states,
+        )

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import torch
 
@@ -35,11 +35,214 @@ logger = logging.getLogger(__name__)
 DEFAULT_FORCE_STREAM_INTERVAL = 50
 
 
+def _append_aligned_optional_output(
+    values: Optional[List[Any]],
+    *,
+    enabled: bool,
+    value: Any,
+    output_count: int,
+) -> Optional[List[Any]]:
+    """Keep a sparse optional field aligned with the emitted request IDs.
+
+    A generation batch may mix requests that do and do not ask for optional
+    response fields such as hidden states.  Once any request enables the
+    field, its list must contain one slot per emitted ``rid``; otherwise the
+    tokenizer manager indexes a compact list with the full-batch request
+    index and can attach data to the wrong request or raise ``IndexError``.
+    """
+
+    if output_count <= 0:
+        raise ValueError("optional output requires a positive output count")
+    if enabled:
+        if values is None:
+            values = [None] * (output_count - 1)
+        values.append(value)
+    elif values is not None:
+        values.append(None)
+    return values
+
+
+def _use_compact_hidden_state_transport(req: Req) -> bool:
+    """Keep internal OmniFlow hidden states as tensors across SGLang IPC.
+
+    Public SGLang requests retain the historical nested-list response contract.
+    OmniFlow's embedded Qwen3-Omni backend is the consumer on both sides of the
+    IPC boundary and accepts tensors directly, avoiding a many-GiB Python-list
+    expansion for concurrent multimodal prompts.
+    """
+
+    extra = getattr(req, "input_extra_infos", None) or {}
+    if isinstance(extra, (list, tuple)):
+        extra = extra[0] if extra else {}
+    return bool(
+        isinstance(extra, dict)
+        and extra.get("_omni_compact_hidden_state_transport")
+    )
+
+
+def _has_active_compact_hidden_state_transport(reqs: Sequence[Req]) -> bool:
+    """Whether this batch contains a consumer of FULL compact states."""
+
+    return any(
+        req.return_hidden_states and _use_compact_hidden_state_transport(req)
+        for req in reqs
+    )
+
+
+def _collect_compact_prefill_hidden_state(
+    req: Req,
+    hidden_states: Optional[torch.Tensor],
+    offset: int,
+    extend_input_len: Optional[int],
+    *,
+    should_collect: bool = True,
+    row_stride: Optional[int] = None,
+) -> int:
+    """Collect one request slice and return the next flat-batch cursor.
+
+    ``LogitsProcessorOutput.hidden_states`` is laid out in ``batch.reqs``
+    order, including requests which are terminal, retracted, non-compact, or
+    did not ask to return hidden states. The cursor must therefore advance for
+    *every* request row even when this helper deliberately does not retain that
+    request's slice. ``extend_input_len`` must be the immutable value captured
+    beside this particular forward result: overlap scheduling is allowed to
+    mutate ``Req.extend_input_len`` for the next chunk before CPU output
+    processing starts.
+
+    ``row_stride`` is present only when FULL capture used one uniform padded
+    block per request. In that layout the retained slice still has
+    ``extend_input_len`` rows, while the cursor advances over the complete
+    padded block. Compact chunks remain CPU tensors instead of nested Python
+    lists. Clone the slice so the request does not retain the complete batch
+    tensor (or its asynchronous copy buffer) while later chunks accumulate.
+    """
+
+    compact = _use_compact_hidden_state_transport(req)
+    if extend_input_len is None:
+        if compact:
+            raise RuntimeError(
+                "compact hidden-state transport requires an immutable "
+                "extend-input-length snapshot"
+            )
+        extend_input_len = req.extend_input_len
+    if hidden_states is None:
+        if should_collect and req.return_hidden_states and compact:
+            # Compact transport is an explicit request contract. Silently
+            # producing an empty list here would surface much later as a bridge
+            # shape error and hide a missing FULL hidden-state capture.
+            raise RuntimeError(
+                "compact hidden-state transport received no hidden-state tensor"
+            )
+        return offset
+    length = int(extend_input_len)
+    if length < 0:
+        raise RuntimeError("extend-input-length snapshot must be non-negative")
+    physical_rows = length if row_stride is None else int(row_stride)
+    if physical_rows < length:
+        raise RuntimeError(
+            "hidden-state row stride is shorter than the request extend length"
+        )
+    end = offset + length
+    next_offset = offset + physical_rows
+    if next_offset > hidden_states.shape[0]:
+        # Tensor slicing truncates an oversized upper bound without warning.
+        # Reject it here so one corrupt length cannot shift every later
+        # request's cursor and attach another request's rows to this response.
+        raise RuntimeError(
+            "hidden-state tensor is shorter than the immutable extend-length "
+            f"layout: need {next_offset} rows, have {hidden_states.shape[0]}"
+        )
+    if should_collect and req.return_hidden_states and compact:
+        req.hidden_states.append(hidden_states[offset:end].cpu().clone())
+    return next_offset
+
+
+def _validate_compact_prefill_hidden_state_layout(
+    reqs: Sequence[Req],
+    hidden_states: Optional[torch.Tensor],
+    extend_input_len_per_req: Optional[Sequence[int]],
+) -> Optional[int]:
+    """Validate FULL-capture rows and return an optional padded row stride.
+
+    FULL hidden-state capture normally flattens requests back-to-back, but a
+    padded CUDA-graph path instead reserves one uniform fixed-width block per
+    request. These are the only two layouts produced by SGLang's FULL capture:
+    dense rows equal ``sum(extend_lens)``; padded rows equal
+    ``batch_size * padded_static_len``. Return that unambiguous uniform stride
+    so the collector skips padding between requests without copying it.
+    """
+
+    compact_reqs = tuple(
+        req
+        for req in reqs
+        if req.return_hidden_states and _use_compact_hidden_state_transport(req)
+    )
+    if not compact_reqs:
+        return None
+    if hidden_states is None:
+        raise RuntimeError(
+            "compact hidden-state transport received no hidden-state tensor"
+        )
+    if extend_input_len_per_req is None:
+        raise RuntimeError(
+            "compact hidden-state transport requires immutable extend-input "
+            "lengths for the complete batch"
+        )
+    if len(extend_input_len_per_req) != len(reqs):
+        raise RuntimeError(
+            "compact hidden-state extend-length count does not match batch: "
+            f"{len(extend_input_len_per_req)} != {len(reqs)}"
+        )
+    lengths = tuple(int(value) for value in extend_input_len_per_req)
+    if any(value < 0 for value in lengths):
+        raise RuntimeError("extend-input-length snapshots must be non-negative")
+    expected_rows = sum(lengths)
+    actual_rows = int(hidden_states.shape[0])
+    if actual_rows == expected_rows:
+        return None
+    batch_size = len(lengths)
+    if batch_size and actual_rows % batch_size == 0:
+        row_stride = actual_rows // batch_size
+        if row_stride >= max(lengths, default=0):
+            return row_stride
+    raise RuntimeError(
+        "compact hidden-state tensor is neither dense nor uniformly padded: "
+        f"logical_rows={expected_rows} physical_rows={actual_rows} "
+        f"batch_size={batch_size}"
+    )
+
+
 class SchedulerOutputProcessorMixin:
     """
     This class implements the output processing logic for Scheduler.
     We put them into a separate file to make the `scheduler.py` shorter.
     """
+
+    def propagate_group_terminal_state(
+        self: Scheduler, reqs: Sequence[Req]
+    ) -> None:
+        """Make every sibling follow an already-selected terminal state."""
+
+        groups: Dict[str, List[Req]] = {}
+        for req in reqs:
+            group_name, _ = req.get_group_specs()
+            if group_name is not None:
+                groups.setdefault(group_name, []).append(req)
+
+        for members in groups.values():
+            terminal_reason = next(
+                (
+                    req.finished_reason or req.to_finish
+                    for req in members
+                    if req.finished() or req.to_finish is not None
+                ),
+                None,
+            )
+            if terminal_reason is None:
+                continue
+            for req in members:
+                if not req.finished() and req.to_finish is None:
+                    req.to_finish = terminal_reason
 
     def _get_storage_backend_type(self) -> str:
         """Get storage backend type from tree_cache."""
@@ -169,13 +372,45 @@ class SchedulerOutputProcessorMixin:
                         for v in logits_output.next_token_token_ids_logprobs_val
                     ]
 
+            compact_hidden_state_active = (
+                _has_active_compact_hidden_state_transport(batch.reqs)
+            )
+            compact_hidden_state_row_stride = (
+                _validate_compact_prefill_hidden_state_layout(
+                    batch.reqs,
+                    None if logits_output is None else logits_output.hidden_states,
+                    extend_input_len_per_req,
+                )
+                if compact_hidden_state_active
+                else None
+            )
+
+            # Compact OmniFlow requests need every chunk.  Keep a separate flat
+            # tensor cursor so the native response path below remains unchanged.
+            compact_hidden_state_offset = 0
             hidden_state_offset = 0
 
             # Check finish conditions
             logprob_pt = 0
 
             for i, (req, next_token_id) in enumerate(zip(batch.reqs, next_token_ids)):
-                if req.finished() or req.is_retracted:
+                terminal = req.finished() or req.is_retracted
+                if compact_hidden_state_active:
+                    compact_hidden_state_offset = (
+                        _collect_compact_prefill_hidden_state(
+                            req,
+                            logits_output.hidden_states,
+                            compact_hidden_state_offset,
+                            (
+                                extend_input_len_per_req[i]
+                                if extend_input_len_per_req is not None
+                                else None
+                            ),
+                            should_collect=not terminal,
+                            row_stride=compact_hidden_state_row_stride,
+                        )
+                    )
+                if terminal:
                     # decode req in mixed batch or retracted req
                     continue
 
@@ -224,17 +459,17 @@ class SchedulerOutputProcessorMixin:
                         req.return_hidden_states
                         and logits_output.hidden_states is not None
                     ):
-                        req.hidden_states.append(
-                            logits_output.hidden_states[
-                                hidden_state_offset : (
-                                    hidden_state_offset := hidden_state_offset
-                                    + len(req.origin_input_ids)
-                                )
-                            ]
-                            .cpu()
-                            .clone()
-                            .tolist()
-                        )
+                        start = hidden_state_offset
+                        hidden_state_offset += len(req.origin_input_ids)
+                        if not _use_compact_hidden_state_transport(req):
+                            hidden = (
+                                logits_output.hidden_states[
+                                    start:hidden_state_offset
+                                ]
+                                .cpu()
+                                .clone()
+                            )
+                            req.hidden_states.append(hidden.tolist())
 
                     if req.grammar is not None:
                         # FIXME: this try-except block is for handling unexpected xgrammar issue.
@@ -526,8 +761,11 @@ class SchedulerOutputProcessorMixin:
                         )
 
             if req.return_hidden_states and logits_output.hidden_states is not None:
+                hidden = logits_output.hidden_states[i].cpu().clone()
                 req.hidden_states.append(
-                    logits_output.hidden_states[i].cpu().clone().tolist()
+                    hidden
+                    if _use_compact_hidden_state_transport(req)
+                    else hidden.tolist()
                 )
 
             if req.grammar is not None:
@@ -1136,14 +1374,18 @@ class SchedulerOutputProcessorMixin:
                         output_token_ids_logprobs_val.append([])
                         output_token_ids_logprobs_idx.append([])
 
-                if req.return_hidden_states:
-                    if output_hidden_states is None:
-                        output_hidden_states = []
-                    output_hidden_states.append(req.hidden_states)
-                if req.return_routed_experts:
-                    if routed_experts is None:
-                        routed_experts = []
-                    routed_experts.append(req.routed_experts)
+                output_hidden_states = _append_aligned_optional_output(
+                    output_hidden_states,
+                    enabled=req.return_hidden_states,
+                    value=req.hidden_states,
+                    output_count=len(rids),
+                )
+                routed_experts = _append_aligned_optional_output(
+                    routed_experts,
+                    enabled=req.return_routed_experts,
+                    value=req.routed_experts,
+                    output_count=len(rids),
+                )
 
                 if req.customized_info is not None:
                     for k, v in req.customized_info.items():
@@ -1162,7 +1404,7 @@ class SchedulerOutputProcessorMixin:
                         req, "prefix_len", 0
                     )
                     if output_extra_infos is None:
-                        output_extra_infos = []
+                        output_extra_infos = [{} for _ in range(len(rids) - 1)]
                     output_extra_infos.append(req_extra_info)
                 elif output_extra_infos is not None:
                     # Keep alignment with rids when some reqs in the batch did

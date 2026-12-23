@@ -1,13 +1,19 @@
 import json
 import logging
 from abc import ABC, abstractmethod
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Literal, Optional, Union
 
 import orjson
 from partial_json_parser.core.exceptions import MalformedJSON
 from partial_json_parser.core.options import Allow
 
-from sglang.srt.entrypoints.openai.protocol import Tool
+try:
+    from xgrammar import StructuralTag, get_model_structural_tag
+except ImportError:
+    StructuralTag = Any
+    get_model_structural_tag = None
+
+from sglang.srt.entrypoints.openai.protocol import Tool, ToolChoice
 from sglang.srt.environ import envs
 from sglang.srt.function_call.core_types import (
     StreamingParseResult,
@@ -21,6 +27,9 @@ from sglang.srt.function_call.utils import (
 )
 
 logger = logging.getLogger(__name__)
+
+# A call takes a few steps; the bound only stops a detector that never idles.
+_MAX_STEPS_PER_CHUNK = 1024
 
 
 class BaseFormatDetector(ABC):
@@ -222,9 +231,9 @@ class BaseFormatDetector(ABC):
                 # Handle parameters/arguments consistency
                 # NOTE: we assume here that the obj is always partial of a single tool call
                 if "parameters" in obj:
-                    assert (
-                        "arguments" not in obj
-                    ), "model generated both parameters and arguments"
+                    assert "arguments" not in obj, (
+                        "model generated both parameters and arguments"
+                    )
                     obj["arguments"] = obj["parameters"]
 
                 current_tool_call = obj
@@ -270,7 +279,7 @@ class BaseFormatDetector(ABC):
                 cur_arguments = current_tool_call.get("arguments")
                 res = StreamingParseResult()
 
-                if cur_arguments:
+                if cur_arguments is not None:
                     # Calculate how much of the arguments we've already streamed
                     sent = len(self.streamed_args_for_tool[self.current_tool_id])
                     cur_args_json = json.dumps(cur_arguments, ensure_ascii=False)
@@ -337,6 +346,46 @@ class BaseFormatDetector(ABC):
             logger.error(f"Error in parse_streaming_increment: {e}")
             return StreamingParseResult()
 
+    def parse_streaming_segments(
+        self, new_text: str, tools: List[Tool]
+    ) -> List[StreamingParseResult]:
+        """Parse a streamed chunk, stepping until a step makes no progress.
+
+        A step of parse_streaming_increment can emit as little as one name or
+        one argument diff, while a chunk can hold whole calls (batched
+        detokenization, stream_interval > 1, speculative decoding).
+
+        A result is sent text first, then calls, so text that follows calls
+        opens a new result; the results are in generation order.
+        """
+        results = [StreamingParseResult()]
+        for i in range(_MAX_STEPS_PER_CHUNK):
+            text = new_text if i == 0 else ""
+            held = self._buffer + text
+            step = self.parse_streaming_increment(text, tools)
+            if (
+                not step.calls
+                and self._buffer == held
+                and not (text and step.normal_text)
+            ):
+                # The step consumed nothing, so the next step would repeat it:
+                # send nothing, or resend the buffer as several detectors'
+                # error paths do. A detector that keeps its text outside
+                # _buffer must send it in one step.
+                break
+            if step.normal_text and results[-1].calls:
+                results.append(StreamingParseResult())
+            results[-1].normal_text += step.normal_text
+            results[-1].calls.extend(step.calls)
+        else:
+            logger.error(
+                "%s still makes progress after %d steps on one chunk; the rest "
+                "of the chunk waits for the next one",
+                type(self).__name__,
+                _MAX_STEPS_PER_CHUNK,
+            )
+        return results
+
     @abstractmethod
     def has_tool_call(self, text: str) -> bool:
         """
@@ -344,9 +393,31 @@ class BaseFormatDetector(ABC):
         """
         raise NotImplementedError()
 
+    def finish(self, tools: List[Tool]) -> StreamingParseResult:
+        """Called once when the stream ends; flush any buffered state.
+
+        Detectors that hold text back while waiting for a marker that can no
+        longer arrive (the stream is over) override this to release it.
+        """
+        return StreamingParseResult()
+
     def supports_structural_tag(self) -> bool:
         """Return True if this detector supports structural tag format."""
         return True
+
+    def parses_required_natively(self) -> bool:
+        """Return True if ``tool_choice="required"`` must skip grammar
+        constraints and parse the model's native output format instead."""
+        return False
+
+    @classmethod
+    def parses_without_tools(cls) -> bool:
+        """Return True if tool-call markup is parsed even when a request
+        declares no tools, so a call to an undeclared tool is not left in content."""
+        return False
+
+    def get_required_tool_parser(self, tool_choice):
+        return None
 
     @abstractmethod
     def structure_info(self) -> _GetInfoFunc:
@@ -361,3 +432,65 @@ class BaseFormatDetector(ABC):
             A function that takes a tool name (str) and returns StructureInfo
         """
         raise NotImplementedError()
+
+    def get_structural_tag_name(self) -> Optional[str]:
+        """Return the XGrammar model name for native structural tags, if supported."""
+        return None
+
+    def get_structural_tag(
+        self,
+        tools: Union[List[Tool], None] = None,
+        tool_choice: Union[ToolChoice, Literal["auto", "required"]] = "auto",
+        thinking_mode: bool = False,
+        parallel_tool_calls: bool = True,
+    ) -> Optional[StructuralTag]:
+        """
+        Return a model-native XGrammar structural tag when supported.
+
+        Args:
+            tools: List of available tools
+            tool_choice: The tool choice setting from the request
+            thinking_mode: Whether to include the model's reasoning prefix in
+                the returned structural tag. Pass False when SGLang's
+                ReasonerGrammarBackend will own the <think>...</think> prefix
+                (the typical case when --reasoning-parser is configured) so
+                only one layer constrains the reasoning section.
+            parallel_tool_calls: Whether multiple tool calls may appear in one
+                assistant response. Forwarded to XGrammar to constrain the
+                number of tool calls in the generated structural tag.
+
+        Returns:
+            StructuralTag if this detector supports model-native tags, otherwise None
+        """
+        structural_tag_name = self.get_structural_tag_name()
+        if not structural_tag_name or get_model_structural_tag is None:
+            return None
+
+        converted_tools = [tool.model_dump() for tool in tools or []]
+        converted_tool_choice = (
+            tool_choice.model_dump()
+            if isinstance(tool_choice, ToolChoice)
+            else tool_choice
+        )
+        return get_model_structural_tag(
+            model=structural_tag_name,
+            tools=converted_tools,
+            tool_choice=converted_tool_choice,
+            reasoning=thinking_mode,
+            parallel_tool_calls=parallel_tool_calls,
+        )
+
+    def get_auto_tool_call_structural_tag(
+        self,
+        tools: Union[List[Tool], None] = None,
+        thinking_mode: bool = False,
+        parallel_tool_calls: bool = True,
+    ) -> Optional[StructuralTag]:
+        """Return an always-on structural tag for automatic tool choice.
+
+        Most formats leave unconstrained text generation enabled for
+        ``tool_choice="auto"`` unless strict mode is requested. Formats with a
+        token that unambiguously starts a tool payload can override this hook
+        to constrain only the payload after that token.
+        """
+        return None

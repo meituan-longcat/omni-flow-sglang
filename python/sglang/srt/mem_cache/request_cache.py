@@ -1,24 +1,42 @@
-import os
-import logging
+"""Load an explicitly selected request adapter, with no default resource owner."""
 import importlib
-logger = logging.getLogger(__name__)
-# ============ 动态导入 RequestCache ============
+import os
+
+
+_UNSET = object()
+_CACHED_REQUEST_CACHE = _UNSET
+
+
 def _import_request_cache():
-    # 读取环境变量
-    module_path = os.getenv("REQUEST_CACHE_MODULE_PATH", "")
-    class_name = os.getenv("REQUEST_CACHE_CLASS_NAME", "RequestCache")
-    logger.info(f"Loading RequestCache from: module={module_path}, class={class_name}")
-    if module_path == "":
+    module_path = os.environ.get("REQUEST_CACHE_MODULE_PATH", "")
+    class_name = os.environ.get("REQUEST_CACHE_CLASS_NAME", "RequestCache")
+    if not module_path:
         return None
     try:
-        module = importlib.import_module(module_path)
-        RequestCache = getattr(module, class_name)
-        logger.info(f"Successfully loaded RequestCache from {module_path}")
-        return RequestCache
-    except (ImportError, AttributeError) as e:
-        logger.error(
-            f"Failed to import RequestCache from {module_path}: {e}. "
-            f"Falling back to default sglang.srt.mem_cache.request_cache"
-        )
-        return None
-RequestCache = _import_request_cache()
+        adapter = getattr(importlib.import_module(module_path), class_name)
+    except (ImportError, AttributeError) as exc:
+        raise RuntimeError(
+            f"Cannot load configured RequestCache {module_path}.{class_name}"
+        ) from exc
+    if not isinstance(adapter, type) or not callable(getattr(adapter, "get_instance", None)):
+        raise TypeError(f"RequestCache {module_path}.{class_name} must expose get_instance")
+    return adapter
+
+
+def get_request_cache():
+    """Resolve and cache the configured RequestCache class lazily."""
+    global _CACHED_REQUEST_CACHE, RequestCache
+    if _CACHED_REQUEST_CACHE is _UNSET:
+        _CACHED_REQUEST_CACHE = _import_request_cache()
+        RequestCache = _CACHED_REQUEST_CACHE
+    return _CACHED_REQUEST_CACHE
+
+
+def reset_request_cache() -> None:
+    """Clear the cached adapter resolution (primarily for tests)."""
+    global _CACHED_REQUEST_CACHE, RequestCache
+    _CACHED_REQUEST_CACHE = _UNSET
+    RequestCache = None
+
+
+RequestCache = get_request_cache()

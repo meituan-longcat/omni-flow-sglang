@@ -6,6 +6,8 @@ from typing import TYPE_CHECKING, Optional, Set, Type
 
 import torch
 
+from sglang.srt.sampling.sampling_params import get_request_sampling_history_range
+
 if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import ScheduleBatch
 
@@ -15,11 +17,15 @@ class BatchedPenalizerOrchestrator:
         self,
         vocab_size: int,
         batch: ScheduleBatch,
-        penalizers: Set[Type["_BatchedPenalizer"]],
+        penalizers: Set[Type[_BatchedPenalizer]],
     ):
         self.vocab_size = vocab_size
         self._batch_ref = weakref.ref(batch)
         self.device = batch.device
+        # Verify even when all penalties are disabled or the upstream caller
+        # bypasses SamplingParams.verify. Never silently ignore an invalid seed.
+        for req in batch.reqs:
+            get_request_sampling_history_range(req, vocab_size=self.vocab_size)
         self.penalizers = {Penalizer: Penalizer(self) for Penalizer in penalizers}
 
         is_required = False
@@ -41,6 +47,27 @@ class BatchedPenalizerOrchestrator:
 
     def reqs(self):
         return self.batch.reqs
+
+    def sampling_history_indices(self):
+        """Ragged prior output as indices; no padded fake token is introduced.
+
+        Called only from a penalty's prepare, not each decode step. Rebuild
+        against the current requests so lazy prepare after filter/merge cannot
+        reuse indices belonging to an earlier batch layout.
+        """
+        rows, tokens = [], []
+        for row, req in enumerate(self.reqs()):
+            span = get_request_sampling_history_range(req, vocab_size=self.vocab_size)
+            if span is not None:
+                start, end = span
+                rows.extend([row] * (end - start))
+                tokens.extend(req.origin_input_ids_unpadded[start:end])
+        if not tokens:
+            return None
+        return (
+            torch.tensor(rows, dtype=torch.long, device=self.device),
+            torch.tensor(tokens, dtype=torch.long, device=self.device),
+        )
 
     def cumulate_output_tokens(self, output_ids: torch.Tensor):
         """
@@ -139,13 +166,13 @@ class BatchedPenalizerOrchestrator:
         self.is_required = False
 
     # Context manager support
-    def __enter__(self) -> "BatchedPenalizerOrchestrator":
+    def __enter__(self) -> BatchedPenalizerOrchestrator:
         return self
 
     def __exit__(self, exc_type, exc, tb) -> None:
         self.release()
 
-    def merge(self, their: "BatchedPenalizerOrchestrator"):
+    def merge(self, their: BatchedPenalizerOrchestrator):
         """
         Merge the penalizers of another orchestrator into this one.
 
@@ -227,7 +254,7 @@ class _BatchedPenalizer(abc.ABC):
 
         self._filter(keep_indices=keep_indices)
 
-    def merge(self, their: "_BatchedPenalizer"):
+    def merge(self, their: _BatchedPenalizer):
         if not self._is_prepared and not their._is_prepared:
             return
 
@@ -281,7 +308,7 @@ class _BatchedPenalizer(abc.ABC):
         pass
 
     @abc.abstractmethod
-    def _merge(self, their: "_BatchedPenalizer"):
+    def _merge(self, their: _BatchedPenalizer):
         """
         Merge the penalizer with another penalizer.
         """

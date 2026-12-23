@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Adapted from https://github.com/vllm-project/vllm/blob/v0.6.4.post1/vllm/distributed/device_communicators/shm_broadcast.py
 
 import logging
@@ -14,9 +16,11 @@ import torch
 import torch.distributed as dist
 from torch.distributed import ProcessGroup
 from zmq import IPV6  # type: ignore
-from zmq import SUB, SUBSCRIBE, XPUB, XPUB_VERBOSE, Context  # type: ignore
+from zmq import SUB, SUBSCRIBE, XPUB, XPUB_NODROP, XPUB_VERBOSE, Context  # type: ignore
 
+from sglang.srt.environ import envs
 from sglang.srt.utils.network import NetworkAddress, get_local_ip_auto, get_open_port
+from sglang.srt.utils.stale_shm_cleanup import make_shm_name
 
 # SGLANG_RINGBUFFER_WARNING_INTERVAL can be set to 60
 SGLANG_RINGBUFFER_WARNING_INTERVAL = int(
@@ -27,7 +31,6 @@ logger = logging.getLogger(__name__)
 
 
 class ShmRingBuffer:
-
     def __init__(
         self,
         n_reader: int,
@@ -98,7 +101,9 @@ class ShmRingBuffer:
             # we are creating a buffer
             self.is_creator = True
             self.shared_memory = shared_memory.SharedMemory(
-                create=True, size=self.total_bytes_of_buffer
+                create=True,
+                size=self.total_bytes_of_buffer,
+                name=make_shm_name("mq"),
             )
             # initialize the metadata section to 0
             with memoryview(
@@ -135,11 +140,21 @@ class ShmRingBuffer:
             ),
         )
 
+    def close(self):
+        """Release the mapping; only its creator removes the shared name."""
+        memory = getattr(self, "shared_memory", None)
+        if memory is None:
+            return
+        memory.close()
+        if self.is_creator:
+            try:
+                memory.unlink()
+            except FileNotFoundError:
+                pass
+        self.shared_memory = None
+
     def __del__(self):
-        if hasattr(self, "shared_memory"):
-            self.shared_memory.close()
-            if self.is_creator:
-                self.shared_memory.unlink()
+        self.close()
 
     @contextmanager
     def get_data(self, current_idx: int):
@@ -167,7 +182,6 @@ class Handle:
 
 
 class MessageQueue:
-
     def __init__(
         self,
         n_reader,  # number of all readers
@@ -190,7 +204,7 @@ class MessageQueue:
                 get_local_ip_auto("0.0.0.0") if n_remote_reader > 0 else "127.0.0.1"
             )
 
-        context = Context()
+        self._context = context = Context()
 
         if n_local_reader > 0:
             # for local readers, we will:
@@ -202,14 +216,23 @@ class MessageQueue:
             # except that it can receive subscription messages
             # to confirm the number of subscribers
             self.local_socket = context.socket(XPUB)
+            self.local_socket.setsockopt(XPUB_NODROP, True)
             # set the verbose option so that we can receive every subscription
             # message. otherwise, we will only receive the first subscription
             # see http://api.zeromq.org/3-3:zmq-setsockopt for more details
             self.local_socket.setsockopt(XPUB_VERBOSE, True)
-            local_subscribe_port = get_open_port()
-            socket_addr = f"tcp://127.0.0.1:{local_subscribe_port}"
-            logger.debug("Binding to %s", socket_addr)
-            self.local_socket.bind(socket_addr)
+            # Bind atomically to avoid get_open_port()'s check-then-bind race;
+            # search from SGLANG_PORT to keep the existing port range.
+            sglang_port = envs.SGLANG_PORT.get()
+            if sglang_port is not None:
+                local_subscribe_port = self.local_socket.bind_to_random_port(
+                    "tcp://127.0.0.1", min_port=sglang_port, max_port=sglang_port + 8
+                )
+            else:
+                local_subscribe_port = self.local_socket.bind_to_random_port(
+                    "tcp://127.0.0.1"
+                )
+            logger.debug("Bound to tcp://127.0.0.1:%d", local_subscribe_port)
             self.current_idx = 0
 
         else:
@@ -222,14 +245,18 @@ class MessageQueue:
             # for remote readers, we will:
             # create a publish-subscribe socket to communicate large data
             self.remote_socket = context.socket(XPUB)
+            self.remote_socket.setsockopt(XPUB_NODROP, True)
             self.remote_socket.setsockopt(XPUB_VERBOSE, True)
             remote_subscribe_port = get_open_port()
             na = NetworkAddress(connect_ip, remote_subscribe_port)
             if na.is_ipv6:
                 self.remote_socket.setsockopt(IPV6, 1)
-            address = na.to_tcp()
-            logger.debug(f"class MessageQueue: Binding remote socket to {address=}")
-            self.remote_socket.bind(address)
+            # get_open_port() only probes; bind atomically in a window from that port.
+            remote_subscribe_port = self.remote_socket.bind_to_random_port(
+                na.to_tcp().rsplit(":", 1)[0],  # address without the port
+                min_port=remote_subscribe_port,
+                max_port=remote_subscribe_port + 32,
+            )
 
         else:
             remote_subscribe_port = None
@@ -251,6 +278,22 @@ class MessageQueue:
 
         logger.debug("Message queue communication handle: %s", self.handle)
 
+    def close(self):
+        """Called after broadcast consumers stop, including frozen-GC workers."""
+        buffer = getattr(self, "buffer", None)
+        if buffer is not None:
+            buffer.close()
+            self.buffer = None
+        for name in ("local_socket", "remote_socket"):
+            sock = getattr(self, name, None)
+            if sock is not None:
+                sock.close(linger=0)
+                setattr(self, name, None)
+        context = getattr(self, "_context", None)
+        if context is not None:
+            context.term()
+            self._context = None
+
     def export_handle(self) -> Handle:
         return self.handle
 
@@ -260,7 +303,7 @@ class MessageQueue:
         self.handle = handle
         self._is_writer = False
 
-        context = Context()
+        self._context = context = Context()
 
         if rank in handle.local_reader_ranks:
             assert handle.buffer is not None
